@@ -70,14 +70,20 @@ async def list_users(
     changed = False
     should_touch_regular_users = role in (None, UserRole.USER)
     if effective_prune_empty and should_touch_regular_users:
-        delete_result = await session.execute(
-            delete(User).where(
-                User.role == UserRole.USER,
-                user_without_artifacts,
-                or_(User.bot_blocked_until.is_(None), User.bot_blocked_until <= now),
-            )
+        eligible = (
+            User.role == UserRole.USER,
+            user_without_artifacts,
+            or_(User.bot_blocked_until.is_(None), User.bot_blocked_until <= now),
         )
-        changed = int(delete_result.rowcount or 0) > 0
+        # Skip accounts currently issuing access and recheck with a fresh
+        # statement after locking candidates.
+        candidates = await session.scalars(
+            select(User.telegram_id).where(*eligible).with_for_update(skip_locked=True)
+        )
+        candidate_ids = candidates.all()
+        if candidate_ids:
+            delete_result = await session.execute(delete(User).where(User.telegram_id.in_(candidate_ids), *eligible))
+            changed = int(delete_result.rowcount or 0) > 0
 
     q = select(User).order_by(User.created_at.desc()).limit(limit)
     if role is not None:

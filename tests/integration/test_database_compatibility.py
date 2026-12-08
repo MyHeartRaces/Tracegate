@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
     reason="requires an isolated PostgreSQL test cluster",
 )
 ROOT = Path(__file__).resolve().parents[2]
-HEAD = "a8c3e5f17b42"
+HEAD = "d6f15b74ac21"
 # Head of the previous production release (Tracegate 3.1.36).
 PREVIOUS_RELEASE_HEAD = "7b31d4e9a205"
 # Head of Tracegate 4.0.0 / 4.1.0.

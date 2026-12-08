@@ -57,25 +57,40 @@ class User(Base):
     devices: Mapped[list[Device]] = relationship(back_populates="user", cascade="all,delete-orphan")
 
 
-class MTProtoAccessGrant(Base):
-    __tablename__ = "mtproto_access_grant"
-
+class _MTProtoGrantFields:
     telegram_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("tg_user.telegram_id", ondelete="CASCADE"),
         primary_key=True,
-    )
-    status: Mapped[RecordStatus] = mapped_column(
-        Enum(RecordStatus, name="mtproto_access_status"),
-        default=RecordStatus.ACTIVE,
-        nullable=False,
-        index=True,
     )
     label: Mapped[str | None] = mapped_column(String(128), nullable=True)
     issued_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class MTProtoAccessGrant(_MTProtoGrantFields, Base):
+    __tablename__ = "mtproto_access_grant"
+
+    status: Mapped[RecordStatus] = mapped_column(
+        Enum(RecordStatus, name="mtproto_access_status"),
+        default=RecordStatus.ACTIVE,
+        nullable=False,
+        index=True,
+    )
+
+
+class MTProtoHomeAccessGrant(_MTProtoGrantFields, Base):
+    __tablename__ = "mtproto_home_access_grant"
+
+    status: Mapped[RecordStatus] = mapped_column(
+        Enum(RecordStatus, name="mtproto_home_access_status"),
+        default=RecordStatus.ACTIVE,
+        nullable=False,
+        index=True,
+    )
+
 
 class Device(Base):
     __tablename__ = "device"

@@ -7,9 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tracegate.enums import EntitlementStatus, NodeRole, RecordStatus
-from tracegate.models import MTProtoAccessGrant, NodeEndpoint, User
+from tracegate.models import MTProtoAccessGrant, MTProtoHomeAccessGrant, NodeEndpoint, User
+from tracegate.services.mtproto import MTPROTO_HOME_ROUTE
 from tracegate.settings import Settings
 
+
+MTProtoGrant = MTProtoAccessGrant | MTProtoHomeAccessGrant
+_GRANT_MODELS = (MTProtoAccessGrant, MTProtoHomeAccessGrant)
 
 class MTProtoGrantError(RuntimeError):
     def __init__(self, *, status_code: int, detail: str) -> None:
@@ -124,8 +128,8 @@ async def issue_mtproto_grant(
     rotate: bool = False,
     issued_by: str | None = None,
     route: str | None = None,
-) -> tuple[MTProtoAccessGrant, dict, bool, str]:
-    user = await session.get(User, telegram_id)
+) -> tuple[MTProtoGrant, dict, bool, str]:
+    user = await session.get(User, telegram_id, with_for_update=True)
     if user is None:
         raise MTProtoGrantError(status_code=404, detail="User not found")
     if user.entitlement_status == EntitlementStatus.BLOCKED:
@@ -155,17 +159,15 @@ async def issue_mtproto_grant(
         raise MTProtoGrantError(status_code=503, detail="The requested MTProto route is unavailable")
 
     now = datetime.now(timezone.utc)
-    grant = await session.get(MTProtoAccessGrant, telegram_id)
-    if grant is None:
-        grant = MTProtoAccessGrant(
-            telegram_id=int(telegram_id),
-            status=RecordStatus.ACTIVE,
-            label=effective_label,
-            issued_by=effective_issued_by or None,
-            last_sync_at=now,
-        )
-        session.add(grant)
-    else:
+    # The account row owns the shared credential and protects home-only accounts
+    # from the previous release's empty-user pruning when rolling back.
+    grant: MTProtoGrant
+    for model in _GRANT_MODELS if route == MTPROTO_HOME_ROUTE else _GRANT_MODELS[:1]:
+        existing = await session.get(model, telegram_id)
+        if existing is None:
+            existing = model(telegram_id=int(telegram_id))
+            session.add(existing)
+        grant = existing
         grant.status = RecordStatus.ACTIVE
         grant.label = effective_label
         grant.issued_by = effective_issued_by or None
@@ -181,7 +183,9 @@ async def revoke_mtproto_grant(
     telegram_id: int,
     ignore_missing: bool = False,
 ) -> tuple[MTProtoAccessGrant | None, bool, str]:
-    grant = await session.get(MTProtoAccessGrant, telegram_id)
+    await session.get(User, telegram_id, with_for_update=True)
+    account = await session.get(MTProtoAccessGrant, telegram_id)
+    home = await session.get(MTProtoHomeAccessGrant, telegram_id)
     node = await resolve_mtproto_node(session, settings=settings)
 
     removed_remote = False
@@ -197,12 +201,14 @@ async def revoke_mtproto_grant(
         if exc.status_code != 404 or not ignore_missing:
             raise
 
-    had_local = grant is not None and grant.status == RecordStatus.ACTIVE
-    if grant is not None:
-        grant.status = RecordStatus.REVOKED
-        grant.last_sync_at = datetime.now(timezone.utc)
+    had_local = any(grant is not None and grant.status == RecordStatus.ACTIVE for grant in (account, home))
+    now = datetime.now(timezone.utc)
+    for grant in (account, home):
+        if grant is not None:
+            grant.status = RecordStatus.REVOKED
+            grant.last_sync_at = now
 
     removed = bool(had_local or removed_remote)
     if not removed and not ignore_missing:
         raise MTProtoGrantError(status_code=404, detail="MTProto access grant not found")
-    return grant, removed, node.name
+    return account, removed, node.name

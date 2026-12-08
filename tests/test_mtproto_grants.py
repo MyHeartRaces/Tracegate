@@ -4,7 +4,7 @@ from uuid import uuid4
 import pytest
 
 from tracegate.enums import EntitlementStatus, NodeRole, RecordStatus, UserRole
-from tracegate.models import MTProtoAccessGrant, NodeEndpoint, User
+from tracegate.models import MTProtoAccessGrant, MTProtoHomeAccessGrant, NodeEndpoint, User
 from tracegate.services.mtproto_grants import MTProtoGrantError, issue_mtproto_grant, revoke_mtproto_grant
 from tracegate.settings import Settings
 
@@ -24,10 +24,11 @@ class _DummySession:
     def __init__(self, *, user: User | None, grant: MTProtoAccessGrant | None, nodes: list[NodeEndpoint]) -> None:
         self.user = user
         self.grant = grant
+        self.home_grant: MTProtoHomeAccessGrant | None = None
         self.nodes = list(nodes)
         self.added: list[object] = []
 
-    async def get(self, model, key):
+    async def get(self, model, key, *, with_for_update=False):
         if model is User:
             if self.user is not None and int(self.user.telegram_id) == int(key):
                 return self.user
@@ -36,6 +37,8 @@ class _DummySession:
             if self.grant is not None and int(self.grant.telegram_id) == int(key):
                 return self.grant
             return None
+        if model is MTProtoHomeAccessGrant:
+            return self.home_grant if self.home_grant is not None and self.home_grant.telegram_id == key else None
         raise AssertionError(f"unexpected model lookup: {model}")
 
     async def execute(self, _stmt):
@@ -45,6 +48,8 @@ class _DummySession:
         self.added.append(obj)
         if isinstance(obj, MTProtoAccessGrant):
             self.grant = obj
+        if isinstance(obj, MTProtoHomeAccessGrant):
+            self.home_grant = obj
 
 
 def _user(*, telegram_id: int = 100, entitlement_status: EntitlementStatus = EntitlementStatus.ACTIVE) -> User:
@@ -145,6 +150,31 @@ async def test_issue_mtproto_grant_upserts_local_metadata(monkeypatch: pytest.Mo
     assert grant.issued_by == "bot"
     assert grant.last_sync_at is not None
     assert session.added == [grant]
+
+
+@pytest.mark.asyncio
+async def test_home_issue_records_its_own_grant_and_shared_revoke_covers_both(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _DummySession(user=_user(), grant=None, nodes=[_transit_node()])
+
+    async def request(_settings, *, node, method, path, json_payload=None):  # noqa: ANN001
+        if method == "DELETE":
+            return {"removed": True}
+        profile = {"routeId": "home"} if path.endswith("/home") else {}
+        return {"changed": True, "profile": profile}
+
+    monkeypatch.setattr("tracegate.services.mtproto_grants._request_transit_agent", request)
+    settings = Settings(agent_auth_token="agent-token")
+    home, *_ = await issue_mtproto_grant(session, settings=settings, telegram_id=100, route="home")
+    assert home is session.home_grant
+    assert session.grant is not None and session.grant.status == RecordStatus.ACTIVE
+
+    mobile, *_ = await issue_mtproto_grant(session, settings=settings, telegram_id=100)
+    reused, *_ = await issue_mtproto_grant(session, settings=settings, telegram_id=100, route="home")
+    assert mobile is session.grant and reused is home
+    assert session.added == [mobile, home]
+
+    await revoke_mtproto_grant(session, settings=settings, telegram_id=100)
+    assert home.status == mobile.status == RecordStatus.REVOKED
 
 
 @pytest.mark.asyncio

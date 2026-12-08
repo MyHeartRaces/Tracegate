@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.2.5 - 2026-12-08
+
+- The Telegram Proxy menu offers the existing mobile route through Entry and
+  an optional home Wi-Fi route through a dedicated Telemt listener on Endpoint.
+- An additive migration records each user's home proxy issuance separately.
+  Both routes keep using the existing FakeTLS SNI and per-account credential.
+
 ## v4.2.4 - 2026-11-20
 
 No database migration or changes to issued connections.

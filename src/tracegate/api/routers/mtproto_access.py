@@ -15,7 +15,7 @@ from tracegate.schemas import (
 )
 from tracegate.security import require_api_scope
 from tracegate.services.mtproto import MTPROTO_HOME_ROUTE
-from tracegate.services.mtproto_grants import MTProtoGrantError, issue_mtproto_grant, revoke_mtproto_grant
+from tracegate.services.mtproto_grants import MTProtoGrant, MTProtoGrantError, issue_mtproto_grant, revoke_mtproto_grant
 from tracegate.settings import get_settings
 
 router = APIRouter(
@@ -25,7 +25,7 @@ router = APIRouter(
 )
 
 
-def _to_read(grant: MTProtoAccessGrant) -> MTProtoAccessRead:
+def _to_read(grant: MTProtoGrant) -> MTProtoAccessRead:
     return MTProtoAccessRead.model_validate(grant, from_attributes=True)
 
 

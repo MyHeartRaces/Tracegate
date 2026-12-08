@@ -382,12 +382,13 @@ def test_migration_revokes_only_hysteria2_chain() -> None:
     assert "op." not in downgrade
 
 
-def test_migration_is_the_single_alembic_head() -> None:
+def test_migration_remains_in_the_single_alembic_history() -> None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
-    assert script.get_heads() == ["a8c3e5f17b42"]
+    assert script.get_heads() == ["d6f15b74ac21"]
+    assert script.get_revision("d6f15b74ac21").down_revision == "a8c3e5f17b42"
     assert script.get_revision("a8c3e5f17b42").down_revision == "d4b6f0e2a315"
 
 
