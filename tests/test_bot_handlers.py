@@ -693,6 +693,29 @@ async def test_tgp_multiple_links_get_one_qr_each(api: FakeApi) -> None:
 
 
 @pytest.mark.asyncio
+async def test_tgp_network_buttons_send_only_the_selected_route(api: FakeApi) -> None:
+    mobile = {"id": "entry", "port": 443, "httpsUrl": "https://t.me/proxy?port=443"}
+    home = {"id": "home", "port": 10445, "httpsUrl": "https://t.me/proxy?port=10445"}
+
+    async def _issue(**kwargs):  # noqa: ANN003, ANN202
+        if kwargs.get("route") == "home":
+            return {"profile": {**home, "routeId": "home", "reused": True}}
+        return {"profile": {**mobile, "links": [mobile, home], "reused": True}}
+
+    api.issue_mtproto_access = _issue
+    mobile_request = DummyCallback(cb.TGP_SHOW)
+    home_request = DummyCallback(cb.TGP_HOME)
+    await mtproto.tgp_show(mobile_request, DummyState(), tracegate_user=USER)
+    await mtproto.tgp_home(home_request, DummyState(), tracegate_user=USER)
+
+    assert "port=443" in mobile_request.message.sent_texts[0]
+    assert "port=10445" not in mobile_request.message.sent_texts[0]
+    assert "port=10445" in home_request.message.sent_texts[0]
+    assert "port=443" not in home_request.message.sent_texts[0]
+    assert len(mobile_request.message.photos) == len(home_request.message.photos) == 1
+
+
+@pytest.mark.asyncio
 async def test_tgp_issue_error_is_mapped(api: FakeApi) -> None:
     api.fail["issue_mtproto_access"] = ApiClientError(status_code=503, path="/mtproto/access/issue", detail="down")
     callback = DummyCallback(cb.TGP_SHOW)

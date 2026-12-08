@@ -2,6 +2,7 @@
 Description=Tracegate MTProto Telemt (%i)
 After=docker.service network-online.target tracegate-agent.service
 Wants=network-online.target
+Wants=tracegate-mtproto-home@%i.service
 Requires=docker.service
 # Hosts without an active Telemt artifact (Entry since 4.0) skip the unit instead of
 # failing ExecStartPre every RestartSec forever.

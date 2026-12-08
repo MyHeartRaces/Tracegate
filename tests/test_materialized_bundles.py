@@ -52,6 +52,34 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def test_home_mtproto_opens_only_the_configured_endpoint_socket(tmp_path: Path) -> None:
+    env = _base_env(tmp_path)
+    env.update(
+        MTPROTO_HOME_HOST="transit.tracegate.test",
+        MTPROTO_HOME_LISTEN_IP="192.0.2.20",
+        MTPROTO_HOME_PORT="10445",
+    )
+    root = Path(env["BUNDLE_MATERIALIZED_ROOT"])
+
+    render_materialized_bundles(MaterializedBundleRenderContext.from_environ(env))
+
+    endpoint = (root / "base-transit" / "nftables.conf").read_text(encoding="utf-8")
+    entry = (root / "base-entry" / "nftables.conf").read_text(encoding="utf-8")
+    assert "ip daddr 192.0.2.20 tcp dport 10445 accept" in endpoint
+    assert "tcp dport 10445" not in entry
+
+
+def test_home_mtproto_cannot_reuse_a_shared_or_backhaul_port(tmp_path: Path) -> None:
+    env = _base_env(tmp_path)
+    env.update(
+        MTPROTO_HOME_HOST="transit.tracegate.test",
+        MTPROTO_HOME_LISTEN_IP="192.0.2.20",
+        MTPROTO_HOME_PORT="9445",
+    )
+    with pytest.raises(MaterializedBundleRenderError, match="dedicated TCP port"):
+        MaterializedBundleRenderContext.from_environ(env)
+
+
 @pytest.mark.parametrize(
     ("dest", "expected"),
     [

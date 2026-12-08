@@ -14,10 +14,15 @@ from tracegate.services.decoy_auth import DecoyAuthConfigError, load_mtproto_pub
 from tracegate.services.mtproto import (
     MTPROTO_DIRECT_PROFILE_NAME,
     MTPROTO_FAKE_TLS_PROFILE_NAME,
+    MTPROTO_HOME_ROUTE,
     MTProtoConfigError,
     build_mtproto_share_links,
 )
 from tracegate.settings import Settings, effective_mtproto_issued_state_file
+
+
+class MTProtoRouteUnavailableError(DecoyAuthConfigError):
+    pass
 
 
 def _mtproto_secret_policy(base_profile: dict[str, Any]) -> str:
@@ -103,7 +108,7 @@ def _mtproto_profile_routes(
                     "primary": bool(raw_route.get("primary", index == 0)),
                 }
             )
-    if routes:
+    if any(row["id"] != MTPROTO_HOME_ROUTE for row in routes):
         routes.sort(key=lambda row: not bool(row["primary"]))
         return routes
     return [
@@ -115,7 +120,7 @@ def _mtproto_profile_routes(
             "primary": index == 0,
         }
         for index, port in enumerate(default_ports)
-    ]
+    ] + routes
 
 
 def _raw_secret_from_client_secret(base_profile: dict[str, Any]) -> str:
@@ -277,12 +282,15 @@ def issue_mtproto_access_profile(
     label: str = "",
     issued_by: str = "",
     rotate: bool = False,
+    route: str | None = None,
     now: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], bool]:
     if int(telegram_id or 0) <= 0:
         raise ValueError("telegram_id must be a positive integer")
 
     base_profile = load_mtproto_public_profile(settings)
+    if route is not None and not any(row["id"] == route for row in base_profile.get("routes", [])):
+        raise MTProtoRouteUnavailableError(f"MTProto {route} route is unavailable")
     effective_now = now or _utc_now()
     normalized_label = str(label or "").strip()
     normalized_issued_by = str(issued_by or "").strip()
@@ -347,21 +355,23 @@ def issue_mtproto_access_profile(
             default_ports=ports,
         )
         link_rows = []
-        for route in route_specs:
+        for spec in route_specs:
+            if route is not None and spec["id"] != route:
+                continue
             links = build_mtproto_share_links(
-                server=str(route["server"]),
-                port=int(route["port"]),
+                server=str(spec["server"]),
+                port=int(spec["port"]),
                 secret_hex=secret_hex,
                 transport=None if secret_policy == "shared" else base_transport,
                 domain=link_domain or None,
             )
             link_rows.append(
                 {
-                    "id": str(route["id"]),
-                    "label": str(route["label"]),
-                    "server": str(route["server"]),
-                    "port": int(route["port"]),
-                    "primary": bool(route["primary"]),
+                    "id": str(spec["id"]),
+                    "label": str(spec["label"]),
+                    "server": str(spec["server"]),
+                    "port": int(spec["port"]),
+                    "primary": bool(spec["primary"]),
                     "clientSecretHex": links.client_secret_hex,
                     "tgUri": links.tg_uri,
                     "httpsUrl": links.https_url,
@@ -396,6 +406,8 @@ def issue_mtproto_access_profile(
     if len(link_rows) > 1:
         profile["publicPorts"] = list(dict.fromkeys(int(row["port"]) for row in link_rows))
         profile["links"] = link_rows
+    if route is not None:
+        profile["routeId"] = primary_link["id"]
     if current.get("label"):
         profile["label"] = str(current["label"])
     if current.get("issuedBy"):

@@ -25,7 +25,9 @@ from tracegate.services.decoy_auth import (
     load_mtproto_public_profile,
     verify_decoy_credentials,
 )
+from tracegate.services.mtproto import MTPROTO_HOME_ROUTE
 from tracegate.services.mtproto_access import (
+    MTProtoRouteUnavailableError,
     issue_mtproto_access_profile,
     load_mtproto_access_entries,
     revoke_mtproto_access,
@@ -340,12 +342,9 @@ async def list_mtproto_access() -> AgentMTProtoAccessListResponse:
     return AgentMTProtoAccessListResponse(ok=True, entries=[_sanitize_mtproto_access_entry(entry) for entry in entries])
 
 
-@app.post(
-    "/v1/mtproto/access/issue",
-    response_model=AgentMTProtoAccessResponse,
-    dependencies=[Depends(require_agent_token)],
-)
-async def issue_mtproto_access(payload: AgentMTProtoAccessIssueRequest) -> AgentMTProtoAccessResponse:
+def _issue_mtproto_access(
+    payload: AgentMTProtoAccessIssueRequest, *, route: str | None = None
+) -> AgentMTProtoAccessResponse:
     try:
         profile, previous_entries, _next_entries, changed = issue_mtproto_access_profile(
             settings,
@@ -353,11 +352,14 @@ async def issue_mtproto_access(payload: AgentMTProtoAccessIssueRequest) -> Agent
             label=str(payload.label or "").strip(),
             issued_by=str(payload.issued_by or "").strip(),
             rotate=bool(payload.rotate),
+            route=route,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MTProto profile is unavailable") from exc
+    except MTProtoRouteUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except DecoyAuthConfigError as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
@@ -382,6 +384,24 @@ async def issue_mtproto_access(payload: AgentMTProtoAccessIssueRequest) -> Agent
         payload.rotate,
     )
     return AgentMTProtoAccessResponse(ok=True, profile=profile, changed=changed)
+
+
+@app.post(
+    "/v1/mtproto/access/issue",
+    response_model=AgentMTProtoAccessResponse,
+    dependencies=[Depends(require_agent_token)],
+)
+async def issue_mtproto_access(payload: AgentMTProtoAccessIssueRequest) -> AgentMTProtoAccessResponse:
+    return _issue_mtproto_access(payload)
+
+
+@app.post(
+    "/v1/mtproto/access/issue/home",
+    response_model=AgentMTProtoAccessResponse,
+    dependencies=[Depends(require_agent_token)],
+)
+async def issue_home_mtproto_access(payload: AgentMTProtoAccessIssueRequest) -> AgentMTProtoAccessResponse:
+    return _issue_mtproto_access(payload, route=MTPROTO_HOME_ROUTE)
 
 
 @app.delete(

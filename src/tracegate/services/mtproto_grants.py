@@ -123,6 +123,7 @@ async def issue_mtproto_grant(
     label: str | None = None,
     rotate: bool = False,
     issued_by: str | None = None,
+    route: str | None = None,
 ) -> tuple[MTProtoAccessGrant, dict, bool, str]:
     user = await session.get(User, telegram_id)
     if user is None:
@@ -139,16 +140,19 @@ async def issue_mtproto_grant(
         "rotate": bool(rotate),
         "issued_by": effective_issued_by,
     }
+    path = "/v1/mtproto/access/issue" if route is None else f"/v1/mtproto/access/issue/{route}"
     response = await _request_transit_agent(
         settings,
         node=node,
         method="POST",
-        path="/v1/mtproto/access/issue",
+        path=path,
         json_payload=payload,
     )
     profile = response.get("profile")
     if not isinstance(profile, dict):
         raise MTProtoGrantError(status_code=502, detail="MTProto agent returned invalid profile payload")
+    if route is not None and profile.get("routeId") != route:
+        raise MTProtoGrantError(status_code=503, detail="The requested MTProto route is unavailable")
 
     now = datetime.now(timezone.utc)
     grant = await session.get(MTProtoAccessGrant, telegram_id)

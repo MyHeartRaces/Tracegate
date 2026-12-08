@@ -172,6 +172,7 @@ class TracegateApiClient:
         label: str | None = None,
         rotate: bool = False,
         issued_by: str | None = None,
+        route: str | None = None,
     ) -> dict:
         payload = {
             "telegram_id": int(telegram_id),
@@ -179,7 +180,8 @@ class TracegateApiClient:
             "rotate": bool(rotate),
             "issued_by": issued_by,
         }
-        return await self._request("POST", "/mtproto/access/issue", json=payload)
+        path = "/mtproto/access/issue" if route is None else f"/mtproto/access/issue/{route}"
+        return await self._request("POST", path, json=payload)
 
     async def revoke_mtproto_access(self, telegram_id: int) -> dict:
         return await self._request("DELETE", f"/mtproto/access/{int(telegram_id)}")

@@ -12,7 +12,7 @@ injected so tests need neither a daemon nor network.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -377,6 +377,15 @@ class HostProber:
         results.append(self._sustain("agent-health", self._agent_health_once))
         if not all(item.ok for item in results):
             return results
+        if (
+            self.role == "endpoint"
+            and context.component == "telemt"
+            and (self.config.state_root / "private/mtproto/home-transit/config.toml").is_file()
+        ):
+            home_unit = "tracegate-mtproto-home@transit.service"
+            digest = context.expected_digests.get("tracegate-mtproto@transit.service")
+            home = replace(context, units=(home_unit,), expected_digests={home_unit: digest} if digest else {})
+            results.append(self._sustain("mtproto-home", lambda: self._home_mtproto_once(home)))
         for name in plan.probes:
             if name == "reality-client":
                 results.append(self._reality_probe(context))
@@ -393,6 +402,13 @@ class HostProber:
             if not results[-1].ok:
                 break
         return results
+
+    def _home_mtproto_once(self, context: ProbeContext) -> tuple[bool, str]:
+        active = self._units_active(context)
+        if not active.ok:
+            return False, active.detail
+        digest = self._container_digests(context)
+        return digest.ok, digest.detail
 
     def _sustain(self, name: str, check: Callable[[], tuple[bool, str]]) -> Evidence:
         """Wait until the check first passes, then require every sample of a >=10 s window to pass."""

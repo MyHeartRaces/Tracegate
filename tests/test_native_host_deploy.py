@@ -285,6 +285,28 @@ def _hop_values(runtime_env: Path) -> dict[str, tuple[int, int]]:
     return values
 
 
+def test_configured_home_proxy_must_be_active_after_native_deploy(tmp_path: Path) -> None:
+    script, env, _ = _endpoint_deploy_env(
+        tmp_path,
+        "MTPROTO_HOME_HOST=endpoint.tracegate.test\n"
+        "MTPROTO_HOME_LISTEN_IP=192.0.2.20\n"
+        "MTPROTO_HOME_PORT=10445\n",
+    )
+    root = Path(env["TRACEGATE_INSTALL_ROOT"])
+    unit = root / "releases/3.1.5/runtime/deploy/systemd/tracegate-mtproto-home@.service"
+    unit.write_text("[Service]\nExecStart=/bin/true\n")
+    _executable(
+        Path(env["TRACEGATE_SYSTEMCTL"]),
+        '#!/bin/sh\nif [ "$*" = "is-active --quiet tracegate-mtproto-home@transit.service" ]; then exit 3; fi\n'
+        "exit 0\n",
+    )
+
+    result = subprocess.run([str(script), "deploy", "3.1.5"], env=env, check=False)
+
+    assert result.returncode != 0
+    assert (root / "current").resolve() == root / "releases/3.1.4/runtime"
+
+
 def test_endpoint_deploy_generates_private_hop_ranges_once(tmp_path: Path) -> None:
     script, env, runtime_env = _endpoint_deploy_env(tmp_path, "DATABASE_URL=postgresql+asyncpg://localhost/tracegate\n")
 

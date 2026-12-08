@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
+from tracegate.constants import TRACEGATE_ALT_PUBLIC_TCP_PORT, TRACEGATE_INTERCONNECT_UDP_PORT
+
 
 class MTProtoConfigError(ValueError):
     pass
@@ -14,6 +16,8 @@ class MTProtoConfigError(ValueError):
 
 MTPROTO_FAKE_TLS_PROFILE_NAME = "MTProto-FakeTLS-Direct"
 MTPROTO_DIRECT_PROFILE_NAME = "MTProto-Direct"
+MTPROTO_HOME_ROUTE = "home"
+MTPROTO_HOME_MSS = 256
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,14 @@ class MTProtoTelemtConfig:
     client_secret_hex: str
 
 
+@dataclass(frozen=True)
+class MTProtoHomeListener:
+    host: str
+    listen_ip: str
+    port: int
+    mss: int
+
+
 def _normalize_hex(value: str) -> str:
     normalized = "".join(ch for ch in str(value or "").strip().lower() if ch in "0123456789abcdef")
     if not normalized:
@@ -64,6 +76,27 @@ def normalize_mtproto_domain(domain: str) -> str:
         return normalized.encode("idna").decode("ascii")
     except UnicodeError as exc:
         raise MTProtoConfigError("MTProto domain is not valid IDNA") from exc
+
+
+def resolve_mtproto_home_listener(
+    host: str, listen_ip: str, port: int, mss: int, *, link_port: int
+) -> MTProtoHomeListener | None:
+    if not (host.strip() or listen_ip.strip() or port):
+        return None
+    if not host.strip() or not listen_ip.strip() or not port:
+        raise MTProtoConfigError("MTPROTO_HOME_HOST, MTPROTO_HOME_LISTEN_IP, and MTPROTO_HOME_PORT must be set together")
+    reserved_ports = {TRACEGATE_ALT_PUBLIC_TCP_PORT, TRACEGATE_INTERCONNECT_UDP_PORT, 9443, 9444, 9445, 9446, link_port}
+    if not 1024 <= port <= 65535 or port in reserved_ports:
+        raise MTProtoConfigError("MTPROTO_HOME_PORT must select a dedicated TCP port outside the shared and backhaul ports")
+    try:
+        addr = ipaddress.IPv4Address(listen_ip.strip())
+    except ValueError as exc:
+        raise MTProtoConfigError("MTPROTO_HOME_LISTEN_IP must be a specific Endpoint IPv4 address") from exc
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_reserved:
+        raise MTProtoConfigError("MTPROTO_HOME_LISTEN_IP must be a specific Endpoint IPv4 address")
+    if not 88 <= mss <= 4096:
+        raise MTProtoConfigError("MTPROTO_HOME_MSS must be between 88 and 4096")
+    return MTProtoHomeListener(normalize_mtproto_domain(host), str(addr), port, mss)
 
 
 def build_mtproto_client_secret(
@@ -339,6 +372,7 @@ def build_mtproto_telemt_config(
     proxy_protocol_trusted_cidrs: tuple[str, ...] | list[str] = (),
     use_middle_proxy: bool | None = None,
     api_listen: str = "127.0.0.1:9091",
+    client_mss: int | None = None,
 ) -> MTProtoTelemtConfig:
     """Build a strict Telemt FakeTLS configuration for the shared L4 demux.
 
@@ -354,6 +388,9 @@ def build_mtproto_telemt_config(
     its own stats API port (``api_listen``) so it does not collide with the
     Endpoint dispatcher. Middle-End is important for cross-DC media delivery;
     the dedicated Entry-to-Endpoint transport remains isolated either way.
+
+    The home instance takes native TCP connections directly. Its client_mss
+    is advertised by the public listener, with a separate loopback health API.
     """
 
     if int(listen_port or 0) <= 0:
@@ -379,7 +416,12 @@ def build_mtproto_telemt_config(
     trusted_cidrs = loopback_cidrs + extra_trusted
 
     bind_ip = str(listen_ip or "").strip() or "127.0.0.1"
-    if bind_ip not in {"127.0.0.1", "::1"}:
+    if client_mss is not None:
+        home = resolve_mtproto_home_listener(public_host, bind_ip, listen_port, client_mss, link_port=0)
+        if home is None or extra_trusted:
+            raise MTProtoConfigError("Telemt home listener does not use a PROXY protocol peer")
+        bind_ip = home.listen_ip
+    elif bind_ip not in {"127.0.0.1", "::1"}:
         # A non-loopback bind is only safe when a source-gated PROXY-protocol
         # ingress fronts Telemt (the entry-endpoint-tunnel link). Refuse to
         # expose it naked otherwise.
@@ -394,6 +436,8 @@ def build_mtproto_telemt_config(
             )
 
     normalized_api_listen = str(api_listen or "").strip() or "127.0.0.1:9091"
+    if client_mss is not None:
+        normalized_api_listen = "127.0.0.1:9291"
     if ":" not in normalized_api_listen:
         raise MTProtoConfigError("Telemt api listen must be host:port")
 
@@ -485,16 +529,33 @@ def build_mtproto_telemt_config(
             "[server]",
             f"port = {int(listen_port)}",
             f"listen_addr_ipv4 = {_toml_string(bind_ip)}",
-            "proxy_protocol = true",
-            "proxy_protocol_header_timeout_ms = 1000",
-            f"proxy_protocol_trusted_cidrs = [{', '.join(_toml_string(cidr) for cidr in trusted_cidrs)}]",
-            f"metrics_listen = {_toml_string(f'127.0.0.1:{int(metrics_port)}')}",
+        ]
+    )
+    if client_mss is None:
+        lines.extend(
+            [
+                "proxy_protocol = true",
+                "proxy_protocol_header_timeout_ms = 1000",
+                f"proxy_protocol_trusted_cidrs = [{', '.join(_toml_string(cidr) for cidr in trusted_cidrs)}]",
+                f"metrics_listen = {_toml_string(f'127.0.0.1:{int(metrics_port)}')}",
+            ]
+        )
+    else:
+        lines.extend(["proxy_protocol = false", f"client_mss = {_toml_string(str(client_mss))}"])
+    lines.extend(
+        [
             "",
             "[server.api]",
             "enabled = true",
             f"listen = {_toml_string(normalized_api_listen)}",
             'whitelist = ["127.0.0.1/32", "::1/128"]',
             "read_only = true",
+        ]
+    )
+    if client_mss is not None:
+        lines.extend(["", "[[server.listeners]]", f"ip = {_toml_string(bind_ip)}"])
+    lines.extend(
+        [
             "",
             "[censorship]",
             f"tls_domain = {_toml_string(normalized_tls_domain)}",

@@ -1,0 +1,24 @@
+[Unit]
+Description=Tracegate Telegram Proxy for home networks (%i)
+After=tracegate-mtproto@%i.service
+PartOf=tracegate-mtproto@%i.service
+Requires=docker.service
+ConditionPathExists=/opt/tracegate/current/deploy/systemd/tracegate-mtproto-home@.service
+ConditionPathExists=/var/lib/tracegate/artifacts/active/telemt.env
+ConditionPathExists=/var/lib/tracegate/private/mtproto/home-%i/config.toml
+
+[Service]
+Restart=always
+RestartSec=3
+TimeoutStartSec=90
+TimeoutStopSec=20
+SuccessExitStatus=143
+EnvironmentFile=/var/lib/tracegate/artifacts/active/telemt.env
+Environment=TRACEGATE_MTPROTO_RUNTIME_ROOT=/var/lib/tracegate/private/mtproto/home-%i
+ExecStartPre=/usr/local/sbin/tracegate-artifact-verify telemt
+ExecStartPre=-/usr/bin/docker rm -f tracegate-mtproto-home-%i
+ExecStartPre=/opt/tracegate/current/deploy/systemd/tracegate-telemt-permissions
+ExecStart=/usr/bin/docker run --rm --name tracegate-mtproto-home-%i --network host --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m --ulimit nofile=65536:65536 -v /var/lib/tracegate/private/mtproto/home-%i:/var/lib/tracegate/private/mtproto/home-%i:rw -v /var/lib/tracegate/private/mtproto/home-%i/config.toml:/app/config.toml:ro ${TRACEGATE_IMAGE} --data-path /var/lib/tracegate/private/mtproto/home-%i /var/lib/tracegate/private/mtproto/home-%i/config.toml
+ExecStartPost=/usr/bin/bash -c 'until /usr/bin/docker exec "tracegate-mtproto-home-%i" /app/telemt healthcheck /app/config.toml --mode ready >/dev/null 2>&1; do sleep 1; done'
+ExecReload=/usr/bin/docker kill --signal=HUP tracegate-mtproto-home-%i
+ExecStop=/usr/bin/docker stop tracegate-mtproto-home-%i

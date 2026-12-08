@@ -14,6 +14,7 @@ from tracegate.schemas import (
     MTProtoAccessRevokeResult,
 )
 from tracegate.security import require_api_scope
+from tracegate.services.mtproto import MTPROTO_HOME_ROUTE
 from tracegate.services.mtproto_grants import MTProtoGrantError, issue_mtproto_grant, revoke_mtproto_grant
 from tracegate.settings import get_settings
 
@@ -48,10 +49,11 @@ async def get_mtproto_access(telegram_id: int, session: AsyncSession = Depends(d
     return _to_read(grant)
 
 
-@router.post("/issue", response_model=MTProtoAccessIssueResult)
-async def issue_mtproto_access(
+async def _issue_mtproto_access(
     payload: MTProtoAccessIssueRequest,
-    session: AsyncSession = Depends(db_session),
+    session: AsyncSession,
+    *,
+    route: str | None = None,
 ) -> MTProtoAccessIssueResult:
     try:
         grant, profile, changed, node = await issue_mtproto_grant(
@@ -61,6 +63,7 @@ async def issue_mtproto_access(
             label=payload.label,
             rotate=payload.rotate,
             issued_by=payload.issued_by,
+            route=route,
         )
     except MTProtoGrantError as exc:
         await session.rollback()
@@ -69,6 +72,22 @@ async def issue_mtproto_access(
     await session.commit()
     await session.refresh(grant)
     return MTProtoAccessIssueResult(grant=_to_read(grant), profile=profile, changed=changed, node=node)
+
+
+@router.post("/issue", response_model=MTProtoAccessIssueResult)
+async def issue_mtproto_access(
+    payload: MTProtoAccessIssueRequest,
+    session: AsyncSession = Depends(db_session),
+) -> MTProtoAccessIssueResult:
+    return await _issue_mtproto_access(payload, session)
+
+
+@router.post("/issue/home", response_model=MTProtoAccessIssueResult)
+async def issue_home_mtproto_access(
+    payload: MTProtoAccessIssueRequest,
+    session: AsyncSession = Depends(db_session),
+) -> MTProtoAccessIssueResult:
+    return await _issue_mtproto_access(payload, session, route=MTPROTO_HOME_ROUTE)
 
 
 @router.delete("/{telegram_id}", response_model=MTProtoAccessRevokeResult)

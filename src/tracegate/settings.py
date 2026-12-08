@@ -15,6 +15,7 @@ from tracegate.services.hysteria_hopping import (
     validate_hop_intervals,
     validate_hop_ranges,
 )
+from tracegate.services.mtproto import MTPROTO_HOME_MSS
 from tracegate.services.runtime_contract import normalize_runtime_profile_name, resolve_runtime_contract
 
 _DEFAULT_MTPROTO_PUBLIC_PROFILE_FILE = "/var/lib/tracegate/private/mtproto/public-profile.json"
@@ -386,11 +387,12 @@ class Settings(BaseSettings):
     mtproto_transport: str = "tls"
     mtproto_public_port: int = 443
     mtproto_route_mode: str = "endpoint-direct"
-    # Optional literal host/IP of the legacy direct-to-Endpoint MTProto route.
-    # When set, Endpoint keeps serving the FakeTLS SNI on TCP/443 so links
-    # users saved earlier keep working; new deliveries carry the Entry route
-    # only.
+    # Legacy direct-to-Endpoint setting. The separate home listener uses its own settings.
     mtproto_direct_backup_host: str = ""
+    mtproto_home_host: str = ""
+    mtproto_home_listen_ip: str = ""
+    mtproto_home_port: int = 0
+    mtproto_home_mss: int = MTPROTO_HOME_MSS
     mtproto_egress_socks_port: int = 11084
     mtproto_link_port: int = Field(default=9445, validation_alias=AliasChoices("MTPROTO_LINK_PORT"))
     mtproto_domain_fronting_host: str = ""

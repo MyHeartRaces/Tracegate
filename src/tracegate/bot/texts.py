@@ -55,7 +55,8 @@ BTN_HOWTO = "📖 Как подключить"
 BTN_TO_CONNECTION = "🔙 К подключению"
 BTN_CONFIRM_SLOT_REVOKE = "🗑 Да, отключить"
 
-BTN_TGP_SHOW = "📲 Показать ссылку"
+BTN_TGP_SHOW = "Для мобильной сети"
+BTN_TGP_HOME = "Для домашней сети(Wi-fi)"
 BTN_TGP_ROTATE = "🔄 Сменить ссылку"
 BTN_TGP_REVOKE = "⛔ Отозвать доступ"
 BTN_TGP_CONFIRM_REVOKE = "⛔ Да, отозвать"
@@ -554,7 +555,7 @@ def tgp_screen(*, has_access: bool | None) -> str:
         lines.append("Статус: доступ выдан.")
     elif has_access is False:
         lines.append("Статус: доступа пока нет.")
-    lines.append("Нажми «📲 Показать ссылку», открой её на устройстве с Telegram и подтверди подключение.")
+    lines.append("Выбери свою сеть, открой ссылку на устройстве с Telegram и подтверди подключение.")
     return "\n".join(lines)
 
 
@@ -567,6 +568,7 @@ TGP_REVOKE_CONFIRM = (
 )
 TGP_REVOKED = "✅ Доступ к Telegram Proxy отозван."
 TGP_NOT_FOUND = "У тебя сейчас нет доступа к Telegram Proxy."
+TGP_HOME_UNAVAILABLE = "Подключение для домашнего Wi-Fi сейчас недоступно."
 
 
 def format_mtproto_link_message(profile: dict) -> str:

@@ -19,6 +19,12 @@ from tracegate.constants import (
     TRACEGATE_PUBLIC_UDP_PORT,
 )
 from tracegate.services.hysteria_hopping import HysteriaHopRangeError, validate_hop_ranges
+from tracegate.services.mtproto import (
+    MTPROTO_HOME_MSS,
+    MTProtoConfigError,
+    MTProtoHomeListener,
+    resolve_mtproto_home_listener,
+)
 from tracegate.services.runtime_contract import normalize_runtime_profile_name
 from tracegate.services.xray_centric import render_xray_centric_xray_config
 
@@ -441,6 +447,7 @@ class MaterializedBundleRenderContext:
     mtproto_link_port: int
     mtproto_route_mode: str
     mtproto_direct_backup_host: str
+    mtproto_home_listener: MTProtoHomeListener | None
     mtproto_egress_socks_port: int
     mtproto_entry_backhaul_uuid: str
     decoy_dir: str
@@ -606,6 +613,18 @@ class MaterializedBundleRenderContext:
         )
         mtproto_route_mode = _first(env, "MTPROTO_ROUTE_MODE", default="entry-endpoint-tunnel")
         mtproto_direct_backup_host = _first(env, "MTPROTO_DIRECT_BACKUP_HOST")
+        try:
+            mtproto_home_listener = resolve_mtproto_home_listener(
+                _env(env, "MTPROTO_HOME_HOST"),
+                _env(env, "MTPROTO_HOME_LISTEN_IP"),
+                _int_env(env, "MTPROTO_HOME_PORT", default=0, min_value=0, max_value=65535),
+                _int_env(env, "MTPROTO_HOME_MSS", default=MTPROTO_HOME_MSS, min_value=88, max_value=4096),
+                link_port=mtproto_link_port,
+            )
+        except MTProtoConfigError as exc:
+            raise MaterializedBundleRenderError(str(exc)) from exc
+        if mtproto_home_listener and (mtproto_route_mode != "entry-endpoint-tunnel" or not mtproto_domain):
+            raise MaterializedBundleRenderError("The home MTProto listener requires entry-endpoint-tunnel and MTPROTO_DOMAIN")
         mtproto_egress_socks_port = _int_env(
             env,
             "MTPROTO_EGRESS_SOCKS_PORT",
@@ -727,6 +746,7 @@ class MaterializedBundleRenderContext:
             mtproto_link_port=mtproto_link_port,
             mtproto_route_mode=mtproto_route_mode,
             mtproto_direct_backup_host=mtproto_direct_backup_host,
+            mtproto_home_listener=mtproto_home_listener,
             mtproto_egress_socks_port=mtproto_egress_socks_port,
             mtproto_entry_backhaul_uuid=mtproto_entry_backhaul_uuid,
             decoy_dir=decoy_dir,
@@ -956,6 +976,22 @@ def _apply_private_overlays(ctx: MaterializedBundleRenderContext) -> None:
             _copy_tree_overlay(decoy_overlay_dir, bundle_dir / "decoy")
 
 
+def _materialize_nft_input_block(path: Path, *, marker: str, rules: tuple[str, ...]) -> None:
+    text = path.read_text(encoding="utf-8")
+    pattern = re.compile(rf"(?ms)^\s*# BEGIN {re.escape(marker)}$.*?^\s*# END {re.escape(marker)}$")
+    block = "\n".join((f"    # BEGIN {marker}", *rules, f"    # END {marker}")) if rules else ""
+    if pattern.search(text):
+        text = pattern.sub(block, text, count=1)
+    elif block:
+        anchor = "    ip protocol icmp accept"
+        if anchor not in text:
+            raise MaterializedBundleRenderError(f"{path} has no input-chain ICMP anchor for {marker}")
+        text = text.replace(anchor, f"{block}\n\n{anchor}", 1)
+    else:
+        return
+    path.write_text(text, encoding="utf-8")
+
+
 def _materialize_source_gated_tcp_block(
     path: Path,
     *,
@@ -979,27 +1015,15 @@ def _materialize_source_gated_tcp_block(
         ) from exc
     family = "ip" if source.version == 4 else "ip6"
     port_expr = str(ports[0]) if len(ports) == 1 else "{ " + ", ".join(str(port) for port in ports) + " }"
-    begin = f"    # BEGIN {marker}"
-    end = f"    # END {marker}"
-    block = "\n".join(
-        (
-            begin,
+    _materialize_nft_input_block(
+        path,
+        marker=marker,
+        rules=(
             "    # Generated after private overlays; only the peer host may reach this link.",
             f"    {family} saddr {source} tcp dport {port_expr} accept",
             f"    tcp dport {port_expr} drop",
-            end,
-        )
+        ),
     )
-    text = path.read_text(encoding="utf-8")
-    pattern = re.compile(rf"(?ms)^\s*# BEGIN {re.escape(marker)}$.*?^\s*# END {re.escape(marker)}$")
-    if pattern.search(text):
-        text = pattern.sub(block, text, count=1)
-    else:
-        anchor = "    ip protocol icmp accept"
-        if anchor not in text:
-            raise MaterializedBundleRenderError(f"{path} has no input-chain ICMP anchor for {marker}")
-        text = text.replace(anchor, f"{block}\n\n{anchor}", 1)
-    path.write_text(text, encoding="utf-8")
 
 
 def _materialize_interserver_firewalls(ctx: MaterializedBundleRenderContext) -> None:
@@ -1021,11 +1045,18 @@ def _materialize_interserver_firewalls(ctx: MaterializedBundleRenderContext) -> 
         source_host=transit_source_host,
         ports=(10444,),
     )
+    endpoint_firewall = ctx.materialized_root / "base-transit" / "nftables.conf"
     _materialize_source_gated_tcp_block(
-        ctx.materialized_root / "base-transit" / "nftables.conf",
+        endpoint_firewall,
         marker="tracegate-managed-entry-link-firewall",
         source_host=ctx.entry_hysteria_listen_host,
         ports=(9443, 9444, 9445, 9446),
+    )
+    home = ctx.mtproto_home_listener
+    _materialize_nft_input_block(
+        endpoint_firewall,
+        marker="tracegate-managed-mtproto-home-firewall",
+        rules=(f"    ip daddr {home.listen_ip} tcp dport {home.port} accept",) if home else (),
     )
 
 
@@ -1571,9 +1602,8 @@ def render_materialized_bundles(ctx: MaterializedBundleRenderContext) -> None:
         "REPLACE_TLS_SERVER_NAME",
         transit_web_tls_server_names,
     )
-    # Telegram Proxy is served only through Entry on TCP/443 (Entry -> link ->
-    # Endpoint-local Telemt). Endpoint never routes the FakeTLS name on its
-    # public listeners, whatever MTPROTO_DIRECT_BACKUP_HOST says.
+    # The optional home Telemt instance owns its dedicated TCP listener.
+    # The shared public HAProxy sockets do not route the FakeTLS SNI.
     mtproto_acl = ""
     mtproto_route = ""
     mtproto_backend = ""

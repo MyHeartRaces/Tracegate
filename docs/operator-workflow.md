@@ -46,8 +46,19 @@ never part of editing the environment.
 - **Direct Reality port.** `REALITY_DIRECT_PORT` is the TCP port written into
   new and re-issued Direct VLESS/REALITY revisions. Endpoint keeps serving
   every port that issued revisions use.
-- **Telegram Proxy route.** In the Entry tunnel mode users receive only the
-  Entry route, and Endpoint renders no public MTProto route. `MTPROTO_DIRECT_BACKUP_HOST` no longer changes Endpoint routing.
+- **Telegram Proxy routes.** The mobile choice uses the existing Entry tunnel.
+  To enable the home choice, set `MTPROTO_HOME_HOST` to a name or address
+  reachable at Endpoint, `MTPROTO_HOME_LISTEN_IP` to its local IPv4 bind
+  address, and `MTPROTO_HOME_PORT` to an unused, unprivileged TCP port.
+  Set them in both the Endpoint runtime and private bundle-render environments.
+  The home Telemt instance shares the mobile route's FakeTLS SNI, cover target
+  and account grants. Its listener advertises `MTPROTO_HOME_MSS` (default 256).
+  The generated Endpoint firewall rule accepts only the configured destination
+  address and port.
+  After the approved Endpoint deploy and bundle reapply, check the home unit
+  and test both authenticated routes with Telegram media transfers. Capture the
+  home SYN-ACK and ClientHello to verify segmentation. Repeat these route
+  checks when promoting a Telemt image.
 - **Hysteria2 port hopping.** On by default: when the Endpoint runtime
   environment has no `HYSTERIA_GECKO_HOP_PORTS` / `HYSTERIA_SALAMANDER_HOP_PORTS`
   keys, `tracegate-host-deploy` generates a random private 3000-port range for

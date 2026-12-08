@@ -14,12 +14,14 @@ from tracegate.constants import (
 from tracegate.services.mtproto import (
     MTPROTO_DIRECT_PROFILE_NAME,
     MTPROTO_FAKE_TLS_PROFILE_NAME,
+    MTPROTO_HOME_ROUTE,
     MTProtoConfigError,
     build_mtproto_mtg_config,
     build_mtproto_share_links,
     build_mtproto_telemt_config,
     load_mtproto_issued_secret_entries,
     normalize_mtproto_domain,
+    resolve_mtproto_home_listener,
 )
 from tracegate.services.runtime_contract import tcp8443_is_public_listener
 from tracegate.services.connection_profiles import (
@@ -69,12 +71,14 @@ def _write_owner_only(path: Path, content: str) -> None:
         os.close(fd)
 
 
-def _write_secret_text_if_changed(path: Path, content: str) -> bool:
+def _write_secret_text_if_changed(path: Path, content: str, *, owner: tuple[int, int] | None = None) -> bool:
     changed = False
     if _read_text(path) != content:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         _write_owner_only(tmp, content)
+        if owner is not None:
+            _set_private_owner(tmp, uid=owner[0], gid=owner[1])
         tmp.replace(path)
         changed = True
     try:
@@ -84,6 +88,8 @@ def _write_secret_text_if_changed(path: Path, content: str) -> bool:
     if current_mode != 0o600:
         path.chmod(0o600)
         changed = True
+    if owner is not None:
+        _set_private_owner(path, uid=owner[0], gid=owner[1])
     return changed
 
 
@@ -1474,11 +1480,21 @@ def _write_mtproto_state(
 
     state_dir = Path(effective_mtproto_public_profile_file(settings)).parent
     runtime_dir = state_dir / "runtime"
+    home_config_file = state_dir / "home-transit" / "config.toml"
     issued_state_file = Path(effective_mtproto_issued_state_file(settings))
     obfuscation_state_json = _role_state_dir(settings, role_lower=runtime_role.lower()) / "runtime-state.json"
     mtproto_runtime = str(settings.private_mtproto_runtime or "mtg").strip().lower() or "mtg"
     if is_tunnel and mtproto_runtime != "telemt":
         raise MTProtoConfigError("entry-endpoint-tunnel requires the Telemt runtime")
+    home_listener = resolve_mtproto_home_listener(
+        settings.mtproto_home_host,
+        settings.mtproto_home_listen_ip,
+        settings.mtproto_home_port,
+        settings.mtproto_home_mss,
+        link_port=settings.mtproto_link_port,
+    )
+    if home_listener and not is_tunnel:
+        raise MTProtoConfigError("The home MTProto listener requires entry-endpoint-tunnel")
     mtproto_transport = str(settings.mtproto_transport or "tls").strip().lower() or "tls"
     if mtproto_transport == "plain":
         mtproto_transport = "raw"
@@ -1578,13 +1594,14 @@ def _write_mtproto_state(
                     if mtproto_route_mode == "entry-local-endpoint-egress"
                     else ""
                 )
+                issued_secrets = load_mtproto_issued_secret_entries(issued_state_file)
                 mtg_config = build_mtproto_telemt_config(
                     listen_port=int(payload["upstreamPort"]),
                     listen_ip=str(payload["upstreamHost"]),
                     tls_domain=normalized_tls_domain,
                     primary_secret_hex=server_secret_hex,
                     socks5_proxy=egress_proxy,
-                    issued_secrets=load_mtproto_issued_secret_entries(issued_state_file),
+                    issued_secrets=issued_secrets,
                     mask_host=settings.mtproto_domain_fronting_host or normalized_tls_domain,
                     mask_port=int(settings.mtproto_domain_fronting_port or 443),
                     public_host=normalized_domain,
@@ -1608,6 +1625,7 @@ def _write_mtproto_state(
         except (MTProtoConfigError, OSError, ValueError):
             changed = _remove_if_exists(profile_path) or changed
             changed = _remove_if_exists(mtproto_config_file) or changed
+            changed = _remove_if_exists(home_config_file) or changed
         else:
             profile_payload = {
                 "protocol": "mtproto",
@@ -1633,10 +1651,6 @@ def _write_mtproto_state(
                 ],
             }
             if is_tunnel and str(settings.mtproto_direct_backup_host or "").strip():
-                # Telegram Proxy is delivered only through Entry on the public
-                # port. MTPROTO_DIRECT_BACKUP_HOST still makes Endpoint serve
-                # the FakeTLS SNI on TCP/443 so backup links users saved
-                # earlier keep working, but no backup route is delivered.
                 profile_payload["routes"] = [
                     {
                         "id": "entry",
@@ -1646,20 +1660,48 @@ def _write_mtproto_state(
                         "primary": True,
                     },
                 ]
-            changed = _write_secret_text_if_changed(profile_path, _json_text(profile_payload)) or changed
+            telemt_owner = (settings.private_mtproto_runtime_uid, settings.private_mtproto_runtime_gid)
             if mtproto_runtime in {"mtg", "telemt"} and mtg_config is not None:
-                changed = _write_secret_text_if_changed(mtproto_config_file, mtg_config.config_text) or changed
-                if mtproto_runtime == "telemt":
-                    _set_private_owner(
-                        mtproto_config_file,
-                        uid=int(settings.private_mtproto_runtime_uid),
-                        gid=int(settings.private_mtproto_runtime_gid),
-                    )
+                changed = _write_secret_text_if_changed(
+                    mtproto_config_file,
+                    mtg_config.config_text,
+                    owner=telemt_owner if mtproto_runtime == "telemt" else None,
+                ) or changed
             else:
                 changed = _remove_if_exists(mtproto_config_file) or changed
+            if home_listener:
+                home_config = build_mtproto_telemt_config(
+                    listen_port=home_listener.port,
+                    listen_ip=home_listener.listen_ip,
+                    public_host=home_listener.host,
+                    public_port=home_listener.port,
+                    tls_domain=normalized_tls_domain,
+                    primary_secret_hex=server_secret_hex,
+                    issued_secrets=issued_secrets,
+                    mask_host=settings.mtproto_domain_fronting_host or normalized_tls_domain,
+                    mask_port=int(settings.mtproto_domain_fronting_port or 443),
+                    tls_front_dir=str(home_config_file.parent / "tlsfront"),
+                    client_mss=home_listener.mss,
+                )
+                changed = _write_secret_text_if_changed(
+                    home_config_file, home_config.config_text, owner=telemt_owner
+                ) or changed
+                profile_payload.setdefault("routes", []).append(
+                    {
+                        "id": MTPROTO_HOME_ROUTE,
+                        "label": "Домашняя сеть (Wi-Fi)",
+                        "server": home_listener.host,
+                        "port": home_listener.port,
+                        "primary": False,
+                    }
+                )
+            else:
+                changed = _remove_if_exists(home_config_file) or changed
+            changed = _write_secret_text_if_changed(profile_path, _json_text(profile_payload)) or changed
     else:
         changed = _remove_if_exists(profile_path) or changed
         changed = _remove_if_exists(mtproto_config_file) or changed
+        changed = _remove_if_exists(home_config_file) or changed
 
     # Ensure the state dir / runtime dir layout exists even if the helper is not active yet.
     runtime_dir.mkdir(parents=True, exist_ok=True)

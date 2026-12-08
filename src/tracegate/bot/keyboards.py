@@ -180,6 +180,7 @@ def tgp_keyboard() -> InlineKeyboardMarkup:
     return _kb(
         [
             [_btn(texts.BTN_TGP_SHOW, cb.TGP_SHOW)],
+            [_btn(texts.BTN_TGP_HOME, cb.TGP_HOME)],
             [_btn(texts.BTN_TGP_ROTATE, cb.TGP_ROTATE)],
             [_btn(texts.BTN_TGP_REVOKE, cb.TGP_REVOKE_ASK)],
             _back_home_row(cb.MENU),

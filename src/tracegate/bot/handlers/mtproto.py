@@ -13,6 +13,7 @@ from tracegate.bot import keyboards, nav, texts
 from tracegate.bot.client import ApiClientError
 from tracegate.bot.delivery import build_qr_png
 from tracegate.bot.handlers.start import current_user, show_error
+from tracegate.services.mtproto import MTPROTO_HOME_ROUTE
 
 router = Router(name="mtproto")
 
@@ -40,7 +41,8 @@ def mtproto_qr_links(profile: dict) -> list[tuple[str, str]]:
     if rows:
         return rows
     https_url = str(profile.get("httpsUrl") or "").strip()
-    return [(texts.MTPROTO_MAIN_ROUTE, https_url)] if https_url else []
+    label = texts.BTN_TGP_HOME if profile.get("routeId") == MTPROTO_HOME_ROUTE else texts.MTPROTO_MAIN_ROUTE
+    return [(label, https_url)] if https_url else []
 
 
 async def _has_access(telegram_id: int) -> bool | None:
@@ -70,21 +72,34 @@ async def tgp_open(callback: CallbackQuery, state: FSMContext) -> None:
     await show_tgp(callback)
 
 
-async def _issue(callback: CallbackQuery, *, rotate: bool, user: dict | None) -> None:
+async def _issue(callback: CallbackQuery, *, rotate: bool, user: dict | None, route: str | None = None) -> None:
     try:
         user = await current_user(callback.from_user.id, user)
+        route_request = {"route": route} if route is not None else {}
         result = await ctx.api.issue_mtproto_access(
             telegram_id=int(user["telegram_id"]),
             label=mtproto_access_label(user),
             rotate=rotate,
             issued_by="bot",
+            **route_request,
         )
         profile = result.get("profile") if isinstance(result.get("profile"), dict) else {}
+        if route is not None and profile.get("routeId") != route:
+            await show_tgp(callback, status=texts.TGP_HOME_UNAVAILABLE)
+            return
+        if route is None and not rotate and isinstance(profile.get("links"), list):
+            profile = {
+                **profile,
+                "links": [
+                    row for row in profile["links"] if isinstance(row, dict) and row.get("id") != MTPROTO_HOME_ROUTE
+                ],
+            }
         qr_links = mtproto_qr_links(profile)
         if not qr_links:
             raise ValueError("API returned no Telegram Proxy link")
     except Exception as exc:  # noqa: BLE001
-        await show_error(callback, exc, where="tgp_issue", fallback=texts.ERR_TGP, user=user, back_callback=cb.TGP)
+        fallback = texts.TGP_HOME_UNAVAILABLE if route == MTPROTO_HOME_ROUTE else texts.ERR_TGP
+        await show_error(callback, exc, where="tgp_issue", fallback=fallback, user=user, back_callback=cb.TGP)
         return
 
     if rotate:
@@ -106,6 +121,12 @@ async def _issue(callback: CallbackQuery, *, rotate: bool, user: dict | None) ->
 async def tgp_show(callback: CallbackQuery, state: FSMContext, tracegate_user: dict | None = None) -> None:
     await state.clear()
     await _issue(callback, rotate=False, user=tracegate_user)
+
+
+@router.callback_query(F.data == cb.TGP_HOME)
+async def tgp_home(callback: CallbackQuery, state: FSMContext, tracegate_user: dict | None = None) -> None:
+    await state.clear()
+    await _issue(callback, rotate=False, user=tracegate_user, route=MTPROTO_HOME_ROUTE)
 
 
 @router.callback_query(F.data == cb.TGP_ROTATE)

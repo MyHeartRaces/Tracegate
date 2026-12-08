@@ -242,6 +242,19 @@ wait_healthy() {
   return 1
 }
 
+reconcile_home_mtproto() (
+  [ "${TRACEGATE_HOST_ROLE}" = endpoint ] || return 0
+  [ -f "${INSTALL_ROOT}/current/deploy/systemd/tracegate-mtproto-home@.service" ] || return 0
+  # shellcheck disable=SC1090
+  source "${RUNTIME_ENV}"
+  if [ -z "${MTPROTO_HOME_HOST:-}" ]; then
+    "${SYSTEMCTL}" stop tracegate-mtproto-home@transit.service
+    return
+  fi
+  "${SYSTEMCTL}" start tracegate-mtproto-home@transit.service &&
+    "${SYSTEMCTL}" is-active --quiet tracegate-mtproto-home@transit.service
+)
+
 restore_previous() {
   local state="${STATE_DIR}/previous.env" previous_runtime
   [ -f "${state}" ] || die "no previous deployment state"
@@ -356,10 +369,10 @@ deploy() {
   sync_release_files "${release}/runtime"
   switch_release "${release}"
   retire_role_units
-  if ! restart_role || ! wait_healthy; then
+  if ! restart_role || ! wait_healthy || ! reconcile_home_mtproto; then
     echo "new native runtime failed; restoring previous release" >&2
     restore_previous
-    wait_healthy || die "rollback runtime failed readiness"
+    wait_healthy && reconcile_home_mtproto || die "rollback runtime failed readiness"
     return 1
   fi
   printf '%s\n' "${version}" >"${STATE_DIR}/active-version"
@@ -373,7 +386,7 @@ deploy() {
 rollback() {
   load_deploy_env
   restore_previous
-  wait_healthy || die "rollback runtime failed readiness"
+  wait_healthy && reconcile_home_mtproto || die "rollback runtime failed readiness"
   echo "native host rollback completed; database migrations were not downgraded"
 }
 

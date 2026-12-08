@@ -394,6 +394,24 @@ def test_common_probes_catch_inactive_units_wrong_digests_and_unhealthy_agent(ho
     assert all(item.ok for item in results) and results[-1].name == "prometheus-ready"
 
 
+def test_telemt_promotion_checks_the_configured_home_instance(host) -> None:
+    image = "ghcr.io/telemt/telemt"
+    _running(host, "telemt", image, D_NEW)
+    prober = host.make()
+    context = _context("telemt", image=f"{image}@{D_NEW}")
+    assert all(item.ok for item in prober.probe(context))
+
+    home_config = prober.config.state_root / "private/mtproto/home-transit/config.toml"
+    home_config.parent.mkdir(parents=True)
+    home_config.touch()
+    host.runner.containers["tracegate-mtproto-home-transit"] = f"{image}@{D_OLD}"
+
+    assert any(not item.ok for item in prober.probe(context))
+
+    host.runner.containers["tracegate-mtproto-home-transit"] = f"{image}@{D_NEW}"
+    assert all(item.ok for item in prober.probe(context))
+
+
 def test_grafana_probe_requires_database_ok(host) -> None:
     _running(host, "grafana", "grafana/grafana", D_NEW)
     host.http["http://127.0.0.1:3000/api/health"] = (200, json.dumps({"database": "failing"}).encode())

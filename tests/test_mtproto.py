@@ -1,4 +1,5 @@
 import json
+import tomllib
 
 import pytest
 
@@ -419,3 +420,36 @@ def test_build_mtproto_official_proxy_command_allows_zero_workers() -> None:
     )
 
     assert "-M" not in command.argv
+
+
+def test_telemt_home_config_advertises_mss_on_its_public_listener() -> None:
+    config = build_mtproto_telemt_config(
+        listen_port=10445,
+        listen_ip="192.0.2.20",
+        public_host="transit.tracegate.test",
+        public_port=10445,
+        tls_domain="proxied.tracegate.test",
+        primary_secret_hex="00112233445566778899aabbccddeeff",
+        mask_host="192.0.2.10",
+        mask_port=10444,
+        client_mss=256,
+    )
+    rendered = tomllib.loads(config.config_text)
+
+    assert rendered["server"] == {
+        "port": 10445,
+        "listen_addr_ipv4": "192.0.2.20",
+        "proxy_protocol": False,
+        "client_mss": "256",
+        "api": {
+            "enabled": True,
+            "listen": "127.0.0.1:9291",
+            "whitelist": ["127.0.0.1/32", "::1/128"],
+            "read_only": True,
+        },
+        "listeners": [{"ip": "192.0.2.20"}],
+    }
+    assert rendered["censorship"]["tls_domain"] == "proxied.tracegate.test"
+    assert rendered["censorship"]["mask_host"] == "192.0.2.10"
+    assert rendered["censorship"]["mask_port"] == 10444
+    assert rendered["general"]["use_middle_proxy"]

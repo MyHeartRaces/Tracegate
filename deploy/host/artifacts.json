@@ -25,7 +25,8 @@
       "image": "ghcr.io/telemt/telemt",
       "channel": "latest",
       "units": [
-        "tracegate-mtproto@.service"
+        "tracegate-mtproto@.service",
+        "tracegate-mtproto-home@.service"
       ],
       "container_prefixes": [
         "tracegate-mtproto-"

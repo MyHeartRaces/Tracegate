@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 from tracegate.bot import main as bot_main
-from tracegate.services.mtproto_access import issue_mtproto_access_profile
+from tracegate.services.mtproto_access import issue_mtproto_access_profile, revoke_mtproto_access
+from tracegate.services.decoy_auth import DecoyAuthConfigError
 from tracegate.services.private_handoffs import _write_mtproto_state
 from tracegate.services.runtime_preflight import validate_runtime_contract_single
 from tracegate.settings import Settings
@@ -112,6 +117,70 @@ def test_new_grants_use_faketls_ee_secrets_by_default(tmp_path: Path) -> None:
     assert profile["clientSecretHex"].endswith(domain_hex)
     assert len(profile["clientSecretHex"]) == 2 + 32 + len(domain_hex)
     assert "secret=ee" in profile["httpsUrl"]
+
+
+def test_home_route_uses_the_same_credential_and_sni_as_entry(tmp_path: Path) -> None:
+    settings = _tunnel_settings(
+        tmp_path,
+        mtproto_home_host="endpoint.tracegate.test",
+        mtproto_home_listen_ip="192.0.2.20",
+        mtproto_home_port=10445,
+    )
+    _public_profile(settings)
+    mobile, *_ = issue_mtproto_access_profile(settings, telegram_id=42)
+    home, *_ = issue_mtproto_access_profile(settings, telegram_id=42, route="home")
+
+    mobile_query = parse_qs(urlsplit(mobile["tgUri"]).query)
+    home_query = parse_qs(urlsplit(home["tgUri"]).query)
+    assert mobile_query["server"] == ["proxied.tracegate.test"]
+    assert mobile_query["port"] == ["443"]
+    assert home_query["server"] == ["endpoint.tracegate.test"]
+    assert home_query["port"] == ["10445"]
+    assert home_query["secret"] == mobile_query["secret"]
+    assert home["reused"] and home["routeId"] == "home"
+    assert "links" not in home
+
+    state = Path(settings.private_runtime_root) / "mtproto"
+    _public_profile(settings)
+    home_config = state / "home-transit" / "config.toml"
+    entry_config = state / "runtime" / "config.toml"
+    entry_users = tomllib.loads(entry_config.read_text())["access"]["users"]
+    assert "tg_42" in entry_users
+    assert tomllib.loads(home_config.read_text())["access"]["users"] == entry_users
+
+    revoke_mtproto_access(settings, telegram_id=42)
+    _public_profile(settings)
+    assert "tg_42" not in tomllib.loads(home_config.read_text())["access"]["users"]
+
+
+def test_requesting_unconfigured_home_route_does_not_issue_access(tmp_path: Path) -> None:
+    settings = _tunnel_settings(tmp_path)
+    _public_profile(settings)
+
+    with pytest.raises(DecoyAuthConfigError, match="home route is unavailable"):
+        issue_mtproto_access_profile(settings, telegram_id=42, route="home")
+
+    state = Path(settings.private_runtime_root) / "mtproto" / "issued.json"
+    assert json.loads(state.read_text())["entries"] == []
+
+
+def test_enabling_home_route_preserves_mobile_ingress_selection(tmp_path: Path) -> None:
+    settings = _tunnel_settings(
+        tmp_path,
+        mtproto_direct_backup_host="",
+        mtproto_ingress_hosts=["entry-alias.tracegate.test"],
+    )
+    _public_profile(settings)
+    original, *_ = issue_mtproto_access_profile(settings, telegram_id=42)
+    settings.mtproto_home_host = "endpoint.tracegate.test"
+    settings.mtproto_home_listen_ip = "192.0.2.20"
+    settings.mtproto_home_port = 10445
+    _public_profile(settings)
+    mobile, *_ = issue_mtproto_access_profile(settings, telegram_id=42)
+
+    assert original["server"] == "entry-alias.tracegate.test"
+    assert mobile["tgUri"] == original["tgUri"]
+    assert mobile["reused"]
 
 
 def test_entry_tunnel_contract_keeps_tcp_8443_forbidden(tmp_path: Path) -> None:

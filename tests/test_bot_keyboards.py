@@ -125,7 +125,8 @@ def test_config_delivery_keyboard_links_guide_connection_and_menu() -> None:
 
 def test_tgp_keyboard_back_goes_to_menu() -> None:
     kb = keyboards.tgp_keyboard()
-    assert callback_datas(kb) == [cb.TGP_SHOW, cb.TGP_ROTATE, cb.TGP_REVOKE_ASK, cb.MENU]
+    assert callback_datas(kb) == [cb.TGP_SHOW, cb.TGP_HOME, cb.TGP_ROTATE, cb.TGP_REVOKE_ASK, cb.MENU]
+    assert button_texts(kb)[:2] == ["Для мобильной сети", "Для домашней сети(Wi-fi)"]
     assert button_texts(kb)[-1] == texts.BTN_BACK
 
 
