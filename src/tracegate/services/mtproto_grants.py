@@ -187,6 +187,7 @@ async def revoke_mtproto_grant(
     account = await session.get(MTProtoAccessGrant, telegram_id)
     home = await session.get(MTProtoHomeAccessGrant, telegram_id)
     node = await resolve_mtproto_node(session, settings=settings)
+    had_local = any(grant is not None and grant.status == RecordStatus.ACTIVE for grant in (account, home))
 
     removed_remote = False
     try:
@@ -198,10 +199,9 @@ async def revoke_mtproto_grant(
         )
         removed_remote = bool(response.get("removed", True))
     except MTProtoGrantError as exc:
-        if exc.status_code != 404 or not ignore_missing:
+        if exc.status_code != 404 or not (ignore_missing or had_local):
             raise
 
-    had_local = any(grant is not None and grant.status == RecordStatus.ACTIVE for grant in (account, home))
     now = datetime.now(timezone.utc)
     for grant in (account, home):
         if grant is not None:

@@ -356,6 +356,8 @@ def issue_mtproto_access_profile(
         )
         link_rows = []
         for spec in route_specs:
+            if route is None and spec["id"] == MTPROTO_HOME_ROUTE:
+                continue
             if route is not None and spec["id"] != route:
                 continue
             links = build_mtproto_share_links(

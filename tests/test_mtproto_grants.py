@@ -158,7 +158,7 @@ async def test_home_issue_records_its_own_grant_and_shared_revoke_covers_both(mo
 
     async def request(_settings, *, node, method, path, json_payload=None):  # noqa: ANN001
         if method == "DELETE":
-            return {"removed": True}
+            raise MTProtoGrantError(status_code=404, detail="Shared credential already removed")
         profile = {"routeId": "home"} if path.endswith("/home") else {}
         return {"changed": True, "profile": profile}
 
@@ -173,7 +173,8 @@ async def test_home_issue_records_its_own_grant_and_shared_revoke_covers_both(mo
     assert mobile is session.grant and reused is home
     assert session.added == [mobile, home]
 
-    await revoke_mtproto_grant(session, settings=settings, telegram_id=100)
+    _, removed, _ = await revoke_mtproto_grant(session, settings=settings, telegram_id=100)
+    assert removed
     assert home.status == mobile.status == RecordStatus.REVOKED
 
 

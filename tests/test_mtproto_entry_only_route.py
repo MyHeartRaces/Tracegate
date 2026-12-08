@@ -139,6 +139,7 @@ def test_home_route_uses_the_same_credential_and_sni_as_entry(tmp_path: Path) ->
     assert home_query["secret"] == mobile_query["secret"]
     assert home["reused"] and home["routeId"] == "home"
     assert "links" not in home
+    assert "links" not in mobile
 
     state = Path(settings.private_runtime_root) / "mtproto"
     _public_profile(settings)
