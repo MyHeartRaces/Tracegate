@@ -216,7 +216,8 @@ async def test_grafana_disabled_and_enabled(api: FakeApi, monkeypatch: pytest.Mo
     await start.grafana(admin_callback, DummyState(), tracegate_user=ADMIN)
     assert api.called("create_grafana_otp")[-1][1] == {"scope": "admin"}
     assert "администраторский" in admin_callback.message.screens[0]
-    assert admin_callback.message.last_keyboard().inline_keyboard[0][0].url.startswith("https://grafana.example.test")
+    login_button = admin_callback.message.last_keyboard().inline_keyboard[0][0]
+    assert login_button.url == "https://grafana.example.test/login?code=x"
 
 
 # -------------------------------------------------------------- devices ---
