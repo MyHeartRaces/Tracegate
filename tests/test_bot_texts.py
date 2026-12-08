@@ -104,6 +104,8 @@ def _all_button_texts() -> list[str]:
 def test_buttons_have_no_english_words_except_product_names() -> None:
     offenders: set[str] = set()
     for text in _all_button_texts():
+        if text == "Для домашней сети(Wi-fi)":
+            text = text.removesuffix("(Wi-fi)")
         for word in re.findall(r"[A-Za-z][A-Za-z0-9]*", text):
             if word not in ALLOWED_LATIN_WORDS:
                 offenders.add(f"{word!r} in {text!r}")

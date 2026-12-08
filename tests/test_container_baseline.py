@@ -17,7 +17,7 @@ def test_engine_units_start_recorded_digests_and_never_pull() -> None:
     units_dir = repo_root / "deploy" / "systemd"
 
     units = sorted({unit for spec in registry["components"].values() for unit in spec["units"]})
-    assert len(units) == 12
+    assert len(units) == 13
 
     for component, spec in sorted(registry["components"].items()):
         image = spec["image"]
