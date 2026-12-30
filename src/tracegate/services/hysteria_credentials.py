@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 from tracegate.services.hysteria_markers import hysteria_ios_safe_username
 
 
@@ -44,6 +46,7 @@ def build_hysteria_auth_payload(
     tg_id: int,
     connection_id: str,
     device_id: str,
+    previous_auth: dict[str, str] | None = None,
 ) -> dict[str, str]:
     mode = normalize_hysteria_auth_mode(auth_mode)
     username = hysteria_ios_safe_username(
@@ -51,22 +54,24 @@ def build_hysteria_auth_payload(
         tg_id=tg_id,
         connection_id=connection_id,
     )
-    password = str(device_id or "").strip()
-    token = build_hysteria_token_value(username=username, password=password)
-
     if mode == "userpass":
+        # Some importers send only the password. Never share that credential
+        # between connections, even when they belong to the same device.
+        password = str(uuid4())
+        if previous_auth and previous_auth.get("type") == mode and previous_auth.get("username") == username:
+            password = previous_auth.get("password") or password
         return {
             "type": "userpass",
             "username": username,
             "password": password,
-            "token": token,
+            "token": build_hysteria_token_value(username=username, password=password),
             "client_id": username,
         }
 
     if mode == "token":
         return {
             "type": "token",
-            "token": build_hysteria_opaque_token_value(username=username, password=password),
+            "token": build_hysteria_opaque_token_value(username=username, password=device_id),
             "client_id": username,
         }
 

@@ -88,6 +88,13 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
+def test_agent_keeps_connections_open_between_scrapes(monkeypatch) -> None:
+    options = {}
+    monkeypatch.setattr(agent_main.uvicorn, "run", lambda _app, **kwargs: options.update(kwargs))
+    agent_main.run()
+    assert options["timeout_keep_alive"] == 45
+
+
 def test_agent_live_endpoint_is_lightweight() -> None:
     with TestClient(agent_main.app) as client:
         response = client.get("/v1/live")
@@ -494,3 +501,32 @@ def test_github_frame_is_hidden_when_auth_is_not_configured(monkeypatch, tmp_pat
         response = client.get("/v1/decoy/github/frame")
 
     assert response.status_code == 404
+
+
+def test_local_hysteria_probe_is_temporary_and_endpoint_only(monkeypatch, tmp_path):
+    from tracegate.services import hysteria_probe as hp
+
+    key = "test-agent-identity-" * 3
+    settings = Settings(agent_auth_token=key, agent_data_root=str(tmp_path), agent_role="TRANSIT", agent_dry_run=True)
+    monkeypatch.setattr(agent_main, "settings", settings)
+    now = 1_800_000_000
+    monkeypatch.setattr(hp.time, "time", lambda: now)
+    token = hp.issue_probe(key)
+    assert key not in token
+    assert agent_main._match_hysteria_auth(token, "127.0.0.1:2345") == "tracegate-hysteria-probe"
+    assert hp.valid_probe(key, token, "[::1]:2345")
+    assert not hp.valid_probe(key, token + "a", "127.0.0.1:2345")
+    assert not hp.valid_probe(key + "a", token, "127.0.0.1:2345")
+    assert not hp.valid_probe(key, token, "")
+    monkeypatch.setattr(hp.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        stdout=b'[{"type":"unicast","dev":"eth0"}]',
+    ))
+    assert not agent_main._match_hysteria_auth(token, "192.0.2.1:2345")
+    monkeypatch.setattr(hp.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        stdout=b'[{"type":"local","dev":"lo"}]',
+    ))
+    assert hp.valid_probe(key, token, "192.0.2.1:2345")
+    monkeypatch.setattr(settings, "agent_role", "ENTRY")
+    assert not agent_main._match_hysteria_auth(token, "127.0.0.1:2345")
+    now += 120
+    assert not hp.valid_probe(key, token, "127.0.0.1:2345")

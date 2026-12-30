@@ -160,7 +160,7 @@ class FakeProber:
 
     def plan(self, component: str) -> ProbePlan:
         reason = self.incomplete.get(component)
-        return ProbePlan(reason is None, ("fake",), reason or "")
+        return ProbePlan(reason is None, ("fake-probe",), reason or "")
 
     def static_check(self, component: str, reference: str, units: tuple[str, ...]) -> CheckResult:
         if reference.endswith(D_OLD):
@@ -251,7 +251,7 @@ def test_tracked_registry_declares_update_tracks_and_policies() -> None:
     }
     assert table == {
         "xray": ("channel", None, "auto", "notify"),
-        "telemt": ("channel", None, "notify", "notify"),
+        "telemt": ("channel", None, "auto", "notify"),
         "shadowtls": ("channel", None, "auto", "auto"),
         "hysteria": ("semver", "v2.*", "auto", "notify"),
         "prometheus": ("semver", "v3.*", "auto", "notify"),
@@ -601,6 +601,77 @@ def test_static_check_failure_rejects_and_rejected_digest_is_never_restaged(env)
         sup.approve("xray", D_NEW, no_soak=True)
 
 
+@pytest.fixture()
+def repaired(env):
+    env.client.digests[(XRAY, "latest")] = D_NEW
+    sup = env.make(soak_days=0)
+    env.prober.check_status["xray"] = "fail"
+    original = env.prober.static_check
+
+    def check(*args):
+        result = original(*args)
+        return CheckResult(result.status, (Evidence("xray-test", result.status == "ok", result.status),))
+
+    env.prober.static_check = check
+    env.prober.plan = lambda _: ProbePlan(True, ("fake-probe",))
+    assert sup.run().rejected == ["xray"]
+    env.prober.check_status.clear()
+    return sup
+
+
+def test_requalify_requires_manual_action_and_audits_success(env, repaired, monkeypatch) -> None:
+    repaired.run()
+    assert env.host.restarts() == []
+    env.clock.days(5)
+    code, _, _ = _cli(env, monkeypatch, "--role", "endpoint", "requalify-xray", D_NEW)
+    assert code == 0
+    assert ("update-requalify", "xray") in _actions(env)
+    assert env.store.read_active("xray") == f"{XRAY}@{D_NEW}"
+    assert _candidate(env, "xray", D_NEW)["requalifications"][0]["reason"].startswith("static check failed")
+
+
+@pytest.mark.parametrize("block", ["operator", "soak", "hold", "plan", "withdrawn", "rollback", "check"])
+def test_requalify_fails_closed(env, repaired, block) -> None:
+    if block == "operator":
+        repaired.reject("xray", D_NEW, reason="static check failed: xray-test: fail")
+    elif block == "soak":
+        repaired = env.make(soak_days=3)
+    elif block == "hold":
+        repaired.set_hold(True)
+    elif block == "plan":
+        env.prober.plan = lambda _: ProbePlan(False, ())
+    elif block == "withdrawn":
+        env.client.digests[(XRAY, "latest")] = D_NEWER
+    elif block == "rollback":
+        del env.host.images[f"{XRAY}@{D_OLD}"]
+    else:
+        env.prober.check_status["xray"] = "fail"
+    with pytest.raises(UpdateError):
+        repaired.requalify_xray(D_NEW)
+    assert not env.host.restarts()
+    assert _candidate(env, "xray", D_NEW)["status"] == "rejected"
+
+
+def test_requalification_retains_rejection_on_baseline_failure_and_rolls_back(env, repaired) -> None:
+    env.prober.fail_when = lambda ctx: ctx.phase == "baseline"
+    assert not repaired.requalify_xray(D_NEW).ok
+    assert not env.host.restarts()
+    assert _candidate(env, "xray", D_NEW)["status"] == "rejected"
+    env.prober.fail_when = lambda ctx: ctx.phase.startswith("after tracegate")
+    assert repaired.requalify_xray(D_NEW).rolled_back == ["xray"]
+    assert env.store.read_active("xray") == f"{XRAY}@{D_OLD}"
+
+
+def test_requalify_recovered_reality_failure(env) -> None:
+    env.client.digests[(XRAY, "latest")] = D_NEW
+    sup = env.make(soak_days=0)
+    env.prober.plan = lambda _: ProbePlan(True, ("reality-client",))
+    env.prober.probe = lambda ctx: [Evidence("reality-client", not ctx.phase.startswith("after tracegate"), "test")]
+    assert sup.run().rolled_back == ["xray"]
+    env.prober.probe = lambda ctx: [Evidence("reality-client", True, "ok")]
+    assert sup.requalify_xray(D_NEW).activated == ["xray"]
+
+
 def test_static_check_failing_for_active_too_queues_instead_of_rejecting(env) -> None:
     # The same check failing for the running version points at the host,
     # not at the candidate: the candidate must not be rejected for good.
@@ -913,3 +984,44 @@ def test_probe_config_from_settings_uses_role_values(monkeypatch) -> None:
     assert config.grafana_url == "http://127.0.0.1:3000"
     assert config.hysteria_backhaul_token == "backhaul"
     assert config.hysteria_server_name == "hy.example.com"
+
+
+@pytest.mark.parametrize("name", ["hysteria", "telemt"])
+@pytest.mark.parametrize("failure", ["none", "baseline", "lost-coverage", "exception"])
+def test_authenticated_auto_update_rechecks_coverage_and_rolls_back(env, name, failure):
+    from dataclasses import replace
+
+    registry = env.store.registry.components
+    registry[name] = replace(registry[name], policy=(("endpoint", "auto"),))
+    spec = registry[name]
+    env.client.digests[(spec.image, "latest" if name == "telemt" else "v2.14.0")] = D_NEW
+    sup = env.make()
+    original = env.prober.probe
+
+    def probe(ctx):
+        if failure == "baseline" and ctx.phase == "baseline":
+            return []
+        if ctx.phase.startswith("after tracegate-"):
+            if failure == "lost-coverage":
+                return [Evidence("wrong", True, "missing required proof")]
+            if failure == "exception":
+                raise ValueError("private diagnostic detail")
+        return original(ctx)
+
+    env.prober.probe = probe
+    sup.run()
+    assert not env.host.restarts()
+    env.clock.days(4)
+    report = sup.run()
+    if failure == "none":
+        assert report.activated == [name]
+        assert env.host.restarts() == list(sup.host_units(name))
+    elif failure == "baseline":
+        assert not env.host.restarts()
+        assert report.pending == [name]
+    else:
+        assert report.rolled_back == [name]
+        assert _candidate(env, name, D_NEW)["status"] == "rejected"
+        assert not sup.hold_active()
+        assert "private diagnostic detail" not in str(report)
+    assert env.store.read_active(name) == f"{spec.image}@{D_NEW if failure == 'none' else D_OLD}"

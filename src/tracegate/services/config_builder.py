@@ -12,7 +12,7 @@ from tracegate.constants import (
     TRACEGATE_FORBIDDEN_PUBLIC_UDP_PORT,
     TRACEGATE_PUBLIC_UDP_PORT,
 )
-from tracegate.enums import ConnectionMode, ConnectionProtocol, ConnectionVariant
+from tracegate.enums import ConnectionMode, ConnectionProtocol, ConnectionVariant, RecordStatus
 from tracegate.models import Connection, Device, User
 from tracegate.services.connection_profiles import (
     RETIRED_CLIENT_PROTOCOL_MESSAGE,
@@ -431,6 +431,9 @@ def build_effective_config(
             },
         }
         if connection.mode == ConnectionMode.DIRECT and connection.variant == ConnectionVariant.V1:
+            # Persist the choice at issuance. Re-exporting an older revision
+            # without this marker must reproduce its original attachment.
+            common["client_options"]["xray_stream_slicing"] = True
             return {
                 **common,
                 "profile": connection_profile_label(connection.protocol, connection.mode, connection.variant),
@@ -484,12 +487,20 @@ def build_effective_config(
         profile_name = connection_profile_label(connection.protocol, connection.mode, connection.variant)
         ech_config_list = endpoints.hysteria_ech_config_list_transit
         ech_force_query = endpoints.hysteria_ech_force_query_transit
+        # The agent stores one login per connection. Keep existing clients
+        # working when a revision is added, including pre-upgrade profiles.
+        current = min(
+            (rev for rev in connection.revisions if rev.status == RecordStatus.ACTIVE),
+            key=lambda rev: rev.slot,
+            default=None,
+        )
         auth_payload = build_hysteria_auth_payload(
             auth_mode=endpoints.hysteria_auth_mode,
             variant=connection.variant.value,
             tg_id=user.telegram_id,
             connection_id=str(connection.id),
             device_id=str(device.id),
+            previous_auth=current.effective_config_json.get("auth") if current else None,
         )
         if endpoints.hysteria_tls_verify:
             # Verify the certificate against the SNI; skip verification only for

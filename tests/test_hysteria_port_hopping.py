@@ -360,3 +360,30 @@ def test_first_hysteria_issue_uses_current_settings() -> None:
     connection.revisions = []
     endpoints = _new_scheme_endpoints()
     assert _sticky_hysteria_endpoints(connection, endpoints) == endpoints
+
+
+def test_password_only_imports_are_scoped_to_the_hysteria_connection():
+    user, device, original = _hysteria(ConnectionMode.DIRECT)
+    _, _, replacement = _hysteria(ConnectionMode.DIRECT)
+    replacement.device_id = device.id
+    replacement.user_id = user.telegram_id
+    endpoints = EndpointSet(
+        transit_host="transit.example.test",
+        entry_host="entry.example.test",
+        hysteria_salamander_password_transit="example-obfs",
+    )
+
+    def build(conn):
+        return build_effective_config(user=user, device=device, connection=conn, selected_sni=None, endpoints=endpoints)
+
+    first = build(original)
+    first_auth = first["auth"]
+    assert first_auth["password"] != str(device.id)
+    assert first_auth["password"] != build(replacement)["auth"]["password"]
+    _with_previous(original, first)
+    assert build(original)["auth"]["password"] != first_auth["password"]  # revoked
+    original.revisions[0].status = RecordStatus.ACTIVE
+    assert build(original)["auth"] == first_auth
+    first_auth.update(password=str(device.id), token=first_auth["username"] + ":" + str(device.id))
+    assert build(original)["auth"] == first_auth  # existing device-based credential
+    assert build(replacement)["auth"]["password"] != first_auth["password"]

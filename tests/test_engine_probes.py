@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from tracegate.services.artifacts import ArtifactStore, load_registry
-from tracegate.services.engine_probes import HostProber, ProbeConfig, parse_unit
+from tracegate.services.engine_probes import HostProber, PAYLOAD_URL, ProbeConfig, parse_unit
 from tracegate.services.engine_updates import ROLE_ENGINE_UNITS, ProbeContext
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +43,7 @@ class FakeRunner:
         self.check_exit = 0
         self.containers: dict[str, str] = {}  # container name -> repo digest reference
         self.client_configs: list[dict] = []
+        self.readers: list[Thread] = []
 
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
@@ -61,12 +63,17 @@ class FakeRunner:
             raise AssertionError("the probe must never pass the private key to a command line")
         if args[:2] == ["run", "-d"]:
             mount = args[args.index("-v") + 1]
-            source = mount.split(":")[0]
-            self.client_configs.append(json.loads(Path(source).read_text(encoding="utf-8")))
+            source = Path(mount.split(":")[0])
+            assert source.is_fifo()
+            reader = Thread(target=lambda: self.client_configs.append(json.loads(source.read_bytes())), daemon=True)
+            self.readers.append(reader)
+            reader.start()
             return _completed(argv, 0, "container-id\n")
         if args[:1] == ["run"]:
             return _completed(argv, self.check_exit, "", "config error line" if self.check_exit else "")
         if args[:2] == ["rm", "-f"]:
+            self.readers[-1].join(timeout=2)
+            assert not self.readers[-1].is_alive()
             return _completed(argv, 0)
         return _completed(argv, 1, stderr=f"unexpected {argv}")
 
@@ -138,6 +145,8 @@ def host(tmp_path: Path):
     socks_results: list[int] = []
 
     def socks_fetch(port: int, url: str, timeout: float) -> int:
+        if url == PAYLOAD_URL:
+            return socks_results.pop(0) if socks_results else 200
         assert url == "https://www.gstatic.com/generate_204"
         return socks_results.pop(0) if socks_results else 204
 
@@ -252,8 +261,9 @@ def test_probe_plans_per_role(host) -> None:
     entry = host.make(role="entry")
     assert entry.plan("shadowtls").complete
     assert not host.make(role="entry", agent_token="").plan("shadowtls").complete
-    for component in ("xray", "hysteria"):
-        assert not entry.plan(component).complete
+    assert entry.plan("xray").complete
+    assert not host.make(role="entry", agent_token="").plan("xray").complete
+    assert not entry.plan("hysteria").complete
     (host.runtime / "xray" / "config.json").write_text("{}", encoding="utf-8")
     assert not endpoint.plan("xray").complete
 
@@ -293,10 +303,13 @@ def test_reality_probe_uses_backhaul_identity_and_never_leaks_the_private_key(ho
     assert all(item.ok for item in results), results
     config = host.runner.client_configs[0]
     outbound = config["outbounds"][0]
-    user = outbound["settings"]["vnext"][0]["users"][0]
-    assert user == {"id": "backhaul-uuid", "encryption": "none", "flow": "xtls-rprx-vision"}
-    assert outbound["settings"]["vnext"][0]["address"] == "127.0.0.1"
-    assert outbound["settings"]["vnext"][0]["port"] == 443
+    assert outbound["settings"] == {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "backhaul-uuid",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+    }
     reality = outbound["streamSettings"]["realitySettings"]
     assert reality == {
         "serverName": "front.example.com",
@@ -336,8 +349,9 @@ def test_backhaul_results_must_be_newer_than_the_switch(host) -> None:
     assert not results[-1].ok and "failing" in results[-1].detail
 
 
-def test_entry_shadowtls_probe_reads_agent_metrics_with_token(host) -> None:
-    _running(host, "shadowtls", "ghcr.io/ihciah/shadow-tls", D_NEW, role="entry")
+@pytest.mark.parametrize("component", ["shadowtls", "xray"])
+def test_entry_probe_reads_agent_metrics_with_token(host, component) -> None:
+    _running(host, component, XRAY if component == "xray" else "ghcr.io/ihciah/shadow-tls", D_NEW, role="entry")
     since = host.clock.t
     lines = []
     for channel, tag in (("shadowtls-primary-a", "to-transit-ss"), ("shadowtls-primary-b", "to-transit-ss2"), ("reality-fallback", "to-transit")):
@@ -346,7 +360,7 @@ def test_entry_shadowtls_probe_reads_agent_metrics_with_token(host) -> None:
             f'tracegate_backhaul_egress_probe_last_try_timestamp_seconds{{channel="{channel}",outbound_tag="{tag}"}} {since + 3}'
         )
     host.http["http://127.0.0.1:8070/metrics"] = (200, "\n".join(lines).encode())
-    results = host.make(role="entry").probe(_context("shadowtls", role="entry", image="x", since=since))
+    results = host.make(role="entry").probe(_context(component, role="entry", image="x", since=since))
     assert all(item.ok for item in results), results
     metrics_calls = [headers for url, headers in host.http_calls if url.endswith("/metrics")]
     assert metrics_calls and all(headers == {"X-Agent-Token": "agent-token"} for headers in metrics_calls)
@@ -431,3 +445,62 @@ def test_reality_plan_is_incomplete_without_configured_public_key(host) -> None:
     plan = host.make(reality_public_key="").plan("xray")
     assert plan.complete is False
     assert "public key" in plan.reason
+
+
+def test_hysteria_local_login_does_not_expose_agent_key_and_fails_on_transfer_loss(host):
+    key = "test-private-agent-key/" * 2
+    prober = host.make(agent_token=key, hysteria_backhaul_token="")
+    assert prober.plan("hysteria").complete
+    _running(host, "hysteria", HYSTERIA, D_NEW)
+    host.socks.extend([200] * 6 + [503])
+    results = prober.probe(_context("hysteria", image=f"{HYSTERIA}@{D_NEW}"))
+    assert results[-2].ok and not results[-1].ok
+    assert "salamander" in results[-1].name
+    first, second = host.runner.client_configs
+    assert first["auth"] != second["auth"]
+    assert key not in str(host.runner.client_configs)
+    assert key not in str(host.runner.calls) + str(results)
+    assert first["auth"] not in str(host.runner.calls) + str(results)
+    assert not any((host.store.root / "probe").iterdir())
+
+
+def test_telemt_paired_services_must_authenticate_and_reach_upstream(host, monkeypatch):
+    from tracegate.services import engine_probes as ep
+
+    prober = host.make(ready_timeout=0)
+    home_unit = prober.config.units_dir / "tracegate-mtproto-home@.service"
+    home_unit.write_text("ExecStart=/usr/bin/docker run --name tracegate-mtproto-home-%i image\n")
+    monkeypatch.setattr(ep, "validate_telemt", lambda _: None)
+    assert not prober.plan("telemt").complete  # Missing PartOf
+    calls = []
+    successful = True
+
+    def fake(argv):
+        if argv[:2] == ["systemctl", "show"]:
+            return _completed(argv, stdout=ep.TELEMT_PRIMARY)
+        if argv[:3] == ["docker", "inspect", "--format"]:
+            return _completed(argv, stdout="healthy")
+        if argv[:2] == ["docker", "logs"]:
+            assert float(argv[argv.index("--since") + 1]) == 123.5
+            return _completed(argv, stdout="RPC handshake ok" if successful else "RPC handshake failed")
+        return host.runner(argv)
+
+    prober.runner = fake
+    monkeypatch.setattr(ep, "probe_telemt_once", lambda *a: (calls.append(a) is None, "authenticated"))
+    assert prober.plan("telemt").complete
+    ctx = _context("telemt", since=123.5)
+    image = host.store.registry.components["telemt"].image
+    _running(host, "telemt", image, D_NEW)
+    home = prober.unit_spec(ep.TELEMT_HOME).container
+    host.runner.containers[home] = f"{image}@{D_OLD}"
+    result = prober.probe(ctx)
+    assert not result[-1].ok and result[-1].name == "mtproto-home"
+    host.runner.containers[home] = f"{image}@{D_NEW}"
+    successful = False
+    result = prober.probe(ctx)
+    assert not result[-1].ok and result[-1].name == "telemt-upstream"
+    successful = True
+    result = prober.probe(ctx)
+    assert len(calls) == prober.config.sustain_samples
+    assert tuple(item.name for item in result) == prober.plan("telemt").probes
+    assert all(item.ok for item in result)

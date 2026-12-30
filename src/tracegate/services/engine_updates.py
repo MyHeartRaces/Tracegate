@@ -613,6 +613,18 @@ class EngineUpdateSupervisor:
             self.sleep(self.settle_seconds)
         return True, "active"
 
+    def _activation_probes(self, context: ProbeContext, *, by: str) -> list[Evidence]:
+        if by != "requalification" and not (by == "auto" and context.component in {"hysteria", "telemt"}):
+            return self.prober.probe(context)
+        try:
+            plan = self.prober.plan(context.component)
+            results = self.prober.probe(context)
+            if not plan.complete or not plan.probes or set(plan.probes) - {item.name for item in results}:
+                results.append(Evidence("coverage", False, f"incomplete {context.component} activation probes"))
+            return results
+        except Exception as exc:
+            return [Evidence("probe", False, type(exc).__name__)]
+
     def _activate(
         self,
         name: str,
@@ -640,7 +652,7 @@ class EngineUpdateSupervisor:
 
         # Baseline: the probe set must pass before anything is switched, so a
         # post-switch failure can be attributed to the candidate.
-        baseline = self.prober.probe(
+        baseline = self._activation_probes(
             ProbeContext(
                 component=name,
                 units=units,
@@ -648,20 +660,34 @@ class EngineUpdateSupervisor:
                 client_image=reference,
                 since=self.now(),
                 phase="baseline",
-            )
+            ),
+            by=by,
         )
         self._evidence(candidate, [Evidence(f"baseline:{item.name}", item.ok, item.detail, item.at) for item in baseline])
         if not baseline or not all(item.ok for item in baseline):
+            if by == "requalification":
+                report.error("xray: baseline failed")
+                return "idle"
             self._queue(name, candidate, "baseline probes failed before switching; nothing changed", report)
             return "idle"
 
         # Re-check hold and state immediately before the switch.
-        if by == "auto" and self.hold_active():
+        if by in {"auto", "requalification"} and self.hold_active():
+            if by == "requalification":
+                report.error("xray: hold is on")
+                return "idle"
             self._queue(name, candidate, "hold is on", report)
             return "idle"
         fresh = read_state(self.state_path) or empty_state(self.role)
         fresh_candidate = fresh["components"].get(name, {}).get("candidates", {}).get(digest)
-        if fresh_candidate is not None and fresh_candidate.get("status") == "rejected":
+        if by == "requalification":
+            if (not fresh_candidate or fresh_candidate.get("status") != "rejected"
+                    or fresh_candidate.get("rejected_at") != candidate.get("rejected_at")
+                    or fresh_candidate.get("reason") != candidate.get("reason")
+                    or not self.prober.plan(name).complete):
+                report.error(f"{name}: rejection or probe coverage changed during requalification")
+                return "idle"
+        elif fresh_candidate is not None and fresh_candidate.get("status") == "rejected":
             self._set_status(name, candidate, "rejected", reason=fresh_candidate.get("reason") or "rejected by operator")
             return "idle"
         if self.store.read_active(name) != active_before:
@@ -679,7 +705,7 @@ class EngineUpdateSupervisor:
             results = [Evidence(f"restart:{unit}", ok, detail)]
             if ok:
                 results.extend(
-                    self.prober.probe(
+                    self._activation_probes(
                         ProbeContext(
                             component=name,
                             units=units,
@@ -687,14 +713,15 @@ class EngineUpdateSupervisor:
                             client_image=reference,
                             since=since,
                             phase=f"after {unit}",
-                        )
+                        ),
+                        by=by,
                     )
                 )
             self._evidence(candidate, results)
             failed = [item for item in results if not item.ok]
             if failed:
                 reason = "; ".join(f"{item.name}: {item.detail}" for item in failed)
-                self._rollback(name, candidate, restarted, active_before, last_good_before, reason, report)
+                self._rollback(name, candidate, restarted, active_before, last_good_before, reason, report, by=by)
                 return "failed"
 
         self._set_status(name, candidate, "activated", reason=f"activated by {by} after passing probes")
@@ -712,6 +739,8 @@ class EngineUpdateSupervisor:
         last_good_before: str | None,
         reason: str,
         report: RunReport,
+        *,
+        by: str,
     ) -> None:
         units = self.host_units(name)
         old_digest = active_before.split("@", 1)[1]
@@ -731,7 +760,7 @@ class EngineUpdateSupervisor:
                 self.store.record("update-restart", name, reference=active_before, detail=f"rollback {unit}: {detail}")
                 results.append(Evidence(f"rollback-restart:{unit}", ok, detail))
             results.extend(
-                self.prober.probe(
+                self._activation_probes(
                     ProbeContext(
                         component=name,
                         units=units,
@@ -739,7 +768,8 @@ class EngineUpdateSupervisor:
                         client_image=active_before,
                         since=self.now(),
                         phase="after rollback",
-                    )
+                    ),
+                    by=by,
                 )
             )
             self._evidence(candidate, [Evidence(f"after-rollback:{item.name}", item.ok, item.detail, item.at) for item in results])
@@ -837,6 +867,58 @@ class EngineUpdateSupervisor:
                 report.note(f"{name}: warning: activating with an incomplete probe set ({plan.reason})")
             self._activate(name, candidate, state, report, by="operator")
             self.save_state(state)
+        return report
+
+    def requalify_xray(self, digest: str) -> RunReport:
+        """One operator attempt after repairing an automatic Xray rejection."""
+        report = RunReport()
+        name = "xray"
+        with self.locked():
+            state = self.load_state()
+            digest, candidate = self._find_candidate(state, name, digest)
+            if not candidate or candidate.get("status") != "rejected" or not candidate.get("rejected_at"):
+                raise UpdateError("xray: expected a rejected digest")
+            evidence = candidate.get("evidence", [])
+            reason = candidate.get("reason") or ""
+            failed = {item["name"] for item in evidence if not item["ok"]}
+            rollback = [item for item in evidence if item["name"].startswith("after-rollback:")]
+            static = reason.startswith("static check failed: xray-test:") and "xray-test" in failed
+            recovered = (
+                reason.startswith("post-switch probe failed: reality-client:")
+                and "reality-client" in failed and any(item["name"] == "after-rollback:reality-client" for item in rollback)
+                and all(item["ok"] for item in rollback)
+            )
+            if "operator" in failed or not (static or recovered):
+                raise UpdateError("xray: no eligible automatic rejection")
+            component = self.store.registry.components[name]
+            reference = f"{component.image}@{digest}"
+            active = self.store.read_active(name)
+            if self.hold_active() or self._soak_remaining({**candidate, "no_soak": False}) > 0:
+                raise UpdateError("xray: hold or soak prevents requalification")
+            if not self.prober.plan(name).complete or not self.host_units(name):
+                raise UpdateError("xray: incomplete probe coverage")
+            if (candidate.get("reference") != reference or candidate.get("digest") != digest
+                    or not active or active == reference or not self.store.image_present(active)
+                    or not self.store.image_present(reference)):
+                raise UpdateError("xray: missing or mismatched candidate or rollback image")
+            if self.client.resolve(component.image, component.channel).digest != digest:
+                raise UpdateError("xray: candidate is no longer current")
+            self.store.record("update-requalify", name, reference=reference, previous=active, detail=reason)
+            for image in (active, reference):
+                result = self.prober.static_check(name, image, self.host_units(name))
+                if result.status != "ok" or not result.evidence or not all(item.ok for item in result.evidence):
+                    raise UpdateError("xray: fresh static checks failed")
+                self._evidence(candidate, result.evidence)
+            # Keep the rejection on disk through baseline checks. Failed or
+            # interrupted attempts must never become eligible for discovery.
+            candidate.setdefault("requalifications", []).append({
+                "at": utc_iso(self.now()), "rejected_at": candidate["rejected_at"], "reason": reason,
+            })
+            outcome = self._activate(name, candidate, state, report, by="requalification")
+            if outcome == "idle":
+                report.error("xray: requalification stopped before switching, rejection retained")
+            else:
+                self.save_state(state)
         return report
 
     def reject(self, name: str, digest: str, *, reason: str = "rejected by operator") -> RunReport:

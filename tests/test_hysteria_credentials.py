@@ -20,8 +20,8 @@ def test_hysteria_userpass_payload_keeps_username_password_and_token() -> None:
 
     assert payload["type"] == "userpass"
     assert payload["username"].startswith("v4_42_")
-    assert payload["password"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    assert payload["token"] == payload["username"] + ":aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert payload["password"] and payload["password"] != "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert payload["token"] == payload["username"] + ":" + payload["password"]
     assert payload["client_id"] == payload["username"]
 
 

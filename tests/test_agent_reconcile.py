@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from tracegate.agent.reconcile import _xray_structural_reload_required, reconcile_all
+from tracegate.agent.reconcile import (
+    _extract_nginx_roots,
+    _normalize_entry_xray_outbounds,
+    _xray_structural_reload_required,
+    reconcile_all,
+)
 from tracegate.services.runtime_preflight import (
     load_fronting_runtime_state,
     load_mtproto_gateway_state,
@@ -2506,6 +2511,29 @@ def test_reconcile_xray_centric_live_sync_passes_hysteria_user_specs(
     ]
 
 
+def test_certbot_webroot_is_never_a_site_deployment_target() -> None:
+    config = """
+        location ^~ /.well-known/acme-challenge/ {
+            root /var/www/tracegate-acme;
+        }
+        root /srv/decoy;
+    """
+    assert _extract_nginx_roots(config) == ["/srv/decoy"]
+
+
+def test_entry_xray_preserves_ambiguous_and_flat_outbounds() -> None:
+    peer = {"address": "transit.example.com", "port": 443}
+    config = {"outbounds": [
+        {"protocol": "vless", "settings": {**peer, "id": "existing"}},
+        {"protocol": "vless", "settings": {"vnext": [{**peer, "users": [{"id": "a"}, {"id": "b"}]}]}},
+        {"protocol": "shadowsocks", "settings": {"servers": [peer, peer]}},
+        {"protocol": "other", "settings": {"servers": [peer]}},
+    ]}
+    original = json.dumps(config)
+    _normalize_entry_xray_outbounds(config)
+    assert json.dumps(config) == original
+
+
 def test_reconcile_entry_forces_dedicated_reality_backhaul_port(tmp_path: Path) -> None:
     settings = Settings(
         agent_data_root=str(tmp_path),
@@ -2531,7 +2559,17 @@ def test_reconcile_entry_forces_dedicated_reality_backhaul_port(tmp_path: Path) 
                     {
                         "tag": "to-transit",
                         "protocol": "vless",
-                        "settings": {"vnext": [{"address": "transit.example.com", "port": 50000, "users": []}]},
+                        "mux": {"enabled": True, "concurrency": 8},
+                        "settings": {"vnext": [{
+                            "address": "transit.example.com",
+                            "port": 50000,
+                            "users": [{"id": "existing", "encryption": "none", "flow": ""}],
+                        }]},
+                    },
+                    {
+                        "tag": "to-transit-ss",
+                        "protocol": "shadowsocks",
+                        "settings": {"servers": [{"address": "127.0.0.1", "port": 1234, "uot": False}]},
                     }
                 ],
             }
@@ -2542,8 +2580,13 @@ def test_reconcile_entry_forces_dedicated_reality_backhaul_port(tmp_path: Path) 
     assert changed == ["xray"]
 
     rendered = json.loads((tmp_path / "runtime/xray/config.json").read_text(encoding="utf-8"))
-    assert rendered["outbounds"][0]["settings"]["vnext"][0]["address"] == "tracegate.test"
-    assert rendered["outbounds"][0]["settings"]["vnext"][0]["port"] == 9446
+    assert rendered["outbounds"][0]["settings"] == {
+        "address": "tracegate.test", "port": 9446, "id": "existing", "encryption": "none", "flow": "",
+        "multiplex": {"maxInnerConns": 8},
+    }
+    assert rendered["outbounds"][0]["mux"] == {"enabled": True, "concurrency": 8}
+    assert rendered["outbounds"][1]["settings"] == {"address": "127.0.0.1", "port": 1234, "uot": False}
+    assert reconcile_all(settings) == []
 
 
 def test_reconcile_entry_adds_sticky_transit_outbounds_per_v2_connection(tmp_path: Path) -> None:

@@ -66,6 +66,45 @@ def test_export_vless_reality_uri() -> None:
     )
 
 
+def test_direct_slicing_changes_only_the_opt_in_xray_attachment() -> None:
+    effective = {
+        "protocol": "vless",
+        "transport": "reality",
+        "server": "gateway.example.com",
+        "port": 443,
+        "uuid": "11111111-2222-4333-8444-555555555555",
+        "sni": "front.example.com",
+        "reality": {"public_key": "PUBKEY", "short_id": "abcd"},
+    }
+    original = export_client_config(effective)
+    sliced = export_client_config(effective, xray_stream_slicing=True)
+    assert sliced.content == original.content
+    assert sliced.extra_messages == original.extra_messages
+    assert sliced.attachment_filename == "direct-vless-sliced.xray.json"
+    base = json.loads(original.attachment_content)
+    config = json.loads(sliced.attachment_content)
+    assert config["inbounds"] == base["inbounds"]
+    (proxy,) = config["outbounds"]
+    assert proxy["protocol"] == "vless"
+    peer = base["outbounds"][0]["settings"]["vnext"][0]
+    assert proxy["settings"] == {"address": peer["address"], "port": peer["port"], **peer["users"][0]}
+    assert proxy["streamSettings"].pop("finalmask") == {
+        "tcp": [{
+            "type": "fragment",
+            "settings": {"packets": "1-1", "lengths": ["1-4"], "delays": ["1-2"]},
+        }]
+    }
+    assert proxy["streamSettings"] == base["outbounds"][0]["streamSettings"]
+    assert original == export_client_config(effective)
+    marked = {**effective, "client_options": {"xray_stream_slicing": True}}
+    assert export_client_config(marked) == sliced
+    assert export_client_config(marked, xray_stream_slicing=False) == original
+    assert export_client_config({**marked, "chain": {}}).attachment_filename == "chain.xray.json"
+    assert export_client_config({**effective, "client_options": {"tcp_fast_open": True}}) == original
+    with pytest.raises(ClientConfigExportError):
+        export_client_config({**effective, "chain": {}}, xray_stream_slicing=True)
+
+
 def test_export_vless_reality_rejects_removed_vless_encryption() -> None:
     encryption = "mlkem768x25519plus.native.0rtt.CLIENT"
     effective = {

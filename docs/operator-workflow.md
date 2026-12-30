@@ -198,30 +198,42 @@ Probe sets (every sample of a window of at least 10 seconds must pass):
   using the internal Entry backhaul identity through the local Reality
   listener fetches a 204 endpoint repeatedly, and every backhaul channel in
   Prometheus reports success with a probe newer than the switch;
-- Endpoint Hysteria: a synthetic Hysteria2 client (the candidate image)
-  with the backhaul auth token fetches the same 204 endpoint through every
-  Hysteria listener of the host; without the token the set is incomplete;
-- ShadowTLS: every backhaul channel reports fresh success (Endpoint from
+- Endpoint Hysteria uses the candidate image to fetch a complete 512 KiB
+  HTTPS response through each local listener at every sample. With no
+  backhaul token, the updater uses a two-minute service login signed with
+  the agent authentication key. This requires an updated agent, a key
+  of at least 32 characters and local routing via loopback for both
+  listener and peer. A configured backhaul token still takes precedence.
+  Synthetic client configs pass through private named pipes.
+- ShadowTLS and Entry Xray require fresh success from every backhaul channel (Endpoint from
   Prometheus, Entry from its agent `/metrics`);
 - Prometheus: `/-/ready`; Grafana: `/api/health` with database `ok`;
-- Telemt and Entry Xray have no authenticated probe yet and are never
-  activated automatically. Entry tracks no Hysteria engine: Entry Hysteria
-  was retired in 4.1.2.
+- Endpoint Telemt requires both configured routes, matching issued grants
+  and service identity, and a paired restart dependency. Both containers
+  must run the expected digest, report healthy and complete fresh upstream
+  RPC handshakes. Each sample authenticates both FakeTLS responses with
+  the bootstrap identity. Missing coverage queues the update for review.
+  Entry Xray still requires operator approval. Entry Hysteria was retired
+  in 4.1.2.
 
 Default policies (`policy` in the registry):
 
 | Component | Endpoint | Entry |
 | --- | --- | --- |
 | xray | auto | notify |
-| hysteria | auto (needs the backhaul token) | - (retired on Entry in 4.1.2) |
+| hysteria | auto | - (retired on Entry in 4.1.2) |
 | shadowtls | auto | auto |
-| telemt | notify | notify |
+| telemt | auto (requires both routes) | notify |
 | prometheus | auto | - |
 | grafana | auto | - |
 
 These probes measure that issued connections of the probed paths keep
 working on this host after the switch; they do not measure censorship
 resistance of a new engine release.
+
+Set `ENTRY_CLIENT_MSS` in the private bundle-render environment when Entry
+needs a per-listener TCP MSS. It applies before SNI routing and leaves the
+issued client links intact. A private HAProxy overlay owns its own bind options.
 
 Operator commands (run on the host, as root):
 
@@ -231,7 +243,13 @@ Operator commands (run on the host, as root):
 - `tracegate-engine-update approve COMPONENT DIGEST [--no-soak]` activates
   a known candidate through the same probe and rollback path, also when the
   policy is `notify` or a hold is on. `--no-soak` skips the remaining soak.
-  A rejected digest is never activated.
+  This command refuses rejected digests.
+- `tracegate-engine-update requalify-xray DIGEST` makes one audited attempt
+  after an operator repairs an Xray config rejection or a Reality failure
+  with verified rollback. First verify sustained authenticated traffic and
+  Endpoint egress in isolation. Operator rejections remain final. The current
+  digest must pass soak, hold, local image, static and full probe checks.
+  A failed baseline leaves the rejection in place. A failed switch rolls back.
 - `tracegate-engine-update reject COMPONENT DIGEST` marks a digest as never
   to be staged or activated.
 - `tracegate-engine-update hold on|off` freezes or releases all automatic

@@ -35,7 +35,7 @@
         "track": "channel"
       },
       "policy": {
-        "endpoint": "notify",
+        "endpoint": "auto",
         "entry": "notify"
       }
     },

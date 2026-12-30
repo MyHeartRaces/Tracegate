@@ -415,6 +415,7 @@ class MaterializedBundleRenderContext:
     # retired in Tracegate 4.1.2; the address still binds the Entry cover-site
     # listener and gates the Endpoint link firewall.
     entry_hysteria_listen_host: str
+    entry_client_mss: int
     transit_hysteria_listen_host: str
     transit_hysteria_tls_cert_file: str
     transit_hysteria_tls_key_file: str
@@ -718,6 +719,7 @@ class MaterializedBundleRenderContext:
             transit_hysteria_stats_secret=transit_hysteria_stats_secret,
             transit_hysteria_auth_url=transit_hysteria_auth_url,
             entry_hysteria_listen_host=entry_hysteria_listen_host,
+            entry_client_mss=_int_env(env, "ENTRY_CLIENT_MSS", default=0, min_value=0, max_value=65535),
             transit_hysteria_listen_host=transit_hysteria_listen_host,
             transit_hysteria_tls_cert_file=transit_hysteria_tls_cert_file,
             transit_hysteria_tls_key_file=transit_hysteria_tls_key_file,
@@ -990,6 +992,77 @@ def _materialize_nft_input_block(path: Path, *, marker: str, rules: tuple[str, .
     else:
         return
     path.write_text(text, encoding="utf-8")
+
+
+def _reality_retry_listener(origin: str, port: int) -> str:
+    """Retry TCP connection setup only. HAProxy must never terminate or replay TLS."""
+    if not 1024 <= port <= 65535 or not re.fullmatch(r"[a-zA-Z0-9.-]+:443", origin):
+        raise MaterializedBundleRenderError("invalid Reality retry origin or loopback port")
+    return f"""
+resolvers tg_reality_front_dns
+  parse-resolv-conf
+  timeout resolve 1s
+  timeout retry 1s
+  hold valid 30s
+
+listen tg_reality_front_retry
+  bind 127.0.0.1:{port}
+  mode tcp
+  no log
+  timeout connect 700ms
+  retries 3
+  server origin {origin} resolvers tg_reality_front_dns resolve-prefer ipv4 init-addr last,libc,none
+"""
+
+
+def _route_common_reality(text: str, groups: list[str]) -> str:
+    """Keep ACL ordering and group listeners while routing selected names to the shared inbound."""
+    if not groups or len(set(groups)) != len(groups) or not re.search(r"(?m)^backend be_transit_reality$", text):
+        raise MaterializedBundleRenderError("invalid common Reality routing configuration")
+    for group in groups:
+        if not re.fullmatch(r"[a-z0-9_]+", group):
+            raise MaterializedBundleRenderError("invalid Reality group name")
+        route = rf"(?m)^([ \t]*use_backend )be_transit_reality_{group}( if reality_{group}_sni)$"
+        text, count = re.subn(route, r"\1be_transit_reality\2", text)
+        if count != 1:
+            raise MaterializedBundleRenderError("missing or ambiguous Reality group route")
+    return text
+
+
+def _materialize_reality_retry(ctx: MaterializedBundleRenderContext) -> None:
+    if ctx.private_overlay_root is None:
+        return
+    marker = ctx.private_overlay_root / "transit" / "reality-retry.port"
+    common = marker.with_name("reality-common.groups")
+    if not marker.is_file():
+        if common.exists():
+            raise MaterializedBundleRenderError("common Reality routes require the retry listener")
+        return
+    raw = marker.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9]{4,5}", raw):
+        raise MaterializedBundleRenderError("invalid Reality retry port")
+    port = int(raw)
+    root = ctx.materialized_root / "base-transit"
+    path = root / "xray.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    # Apply after cloning the SNI groups so their destinations stay independent.
+    rows = [row for row in payload["inbounds"] if row.get("tag") == "vless-reality-in"]
+    if len(rows) != 1 or any(row.get("port") == port for row in payload["inbounds"]):
+        raise MaterializedBundleRenderError("missing or ambiguous Reality inbound or port conflict")
+    reality = rows[0]["streamSettings"]["realitySettings"]
+    if "target" in reality:
+        raise MaterializedBundleRenderError("cannot replace an explicit Reality target")
+    listener = _reality_retry_listener(reality["dest"], port)
+    haproxy = root / "haproxy.cfg"
+    text = haproxy.read_text(encoding="utf-8")
+    if "tg_reality_front_retry" in text or re.search(rf"(?m)^\s*bind\s+\S*:{port}\b", text):
+        raise MaterializedBundleRenderError("HAProxy Reality retry listener conflict")
+    if common.is_file():
+        text = _route_common_reality(text, common.read_text(encoding="utf-8").split())
+    # Keep dest for the agent's SNI reconciliation. Xray prioritizes target.
+    reality["target"] = f"127.0.0.1:{port}"
+    haproxy.write_text(text.rstrip() + "\n" + listener, encoding="utf-8")
+    _write_json(path, payload)
 
 
 def _materialize_source_gated_tcp_block(
@@ -1501,6 +1574,10 @@ def render_materialized_bundles(ctx: MaterializedBundleRenderContext) -> None:
         "REPLACE_ENTRY_BIND_HOST",
         ctx.entry_hysteria_listen_host,
     )
+    entry_haproxy = entry_haproxy.replace(
+        "REPLACE_ENTRY_CLIENT_MSS",
+        f" mss {ctx.entry_client_mss}" if ctx.entry_client_mss else "",
+    )
     entry_mtproto_acl = ""
     entry_mtproto_route = ""
     entry_mtproto_backend = ""
@@ -1630,4 +1707,5 @@ def render_materialized_bundles(ctx: MaterializedBundleRenderContext) -> None:
     _materialize_interserver_firewalls(ctx)
     _materialize_hysteria_hop_firewall(ctx)
     _materialize_transit_secret_surface(ctx)
+    _materialize_reality_retry(ctx)
     _write_materialized_manifest(ctx)

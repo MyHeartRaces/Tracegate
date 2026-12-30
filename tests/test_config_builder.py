@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import pytest
 
+from tracegate.client_export.config import export_client_config
 from tracegate.constants import (
     TRACEGATE_FORBIDDEN_PUBLIC_TCP_PORT,
     TRACEGATE_FORBIDDEN_PUBLIC_UDP_PORT,
@@ -68,6 +69,8 @@ def test_chain_reality_enters_via_entry_and_points_to_transit() -> None:
     assert cfg["transport"] == "reality_raw"
     assert cfg["flow"] == "xtls-rprx-vision"
     assert cfg["chain"]["type"] == "entry_transit_private_relay"
+    assert "xray_stream_slicing" not in cfg["client_options"]
+    assert export_client_config(cfg).attachment_filename == "chain.xray.json"
     assert cfg["chain"]["entry"] == "entry.example.com"
     assert cfg["chain"]["transit"] == "transit.example.com"
     assert cfg["chain"]["carrier"] == "vless-reality-raw"
@@ -117,6 +120,8 @@ def test_direct_reality_uses_transit_reality_keys() -> None:
 
     assert cfg["server"] == "transit.example.com"
     assert cfg["profile"] == "v1-direct-reality-vless"
+    assert cfg["client_options"]["xray_stream_slicing"] is True
+    assert export_client_config(cfg).attachment_filename == "direct-vless-sliced.xray.json"
     assert cfg["reality"]["public_key"] == "pub-t"
     assert cfg["reality"]["short_id"] == "sid-t"
     assert cfg["local_socks"]["auth"]["required"] is True

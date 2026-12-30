@@ -254,6 +254,9 @@ def _extract_nginx_roots(config_text: str) -> list[str]:
         if not stripped.startswith("root ") or not stripped.endswith(";"):
             continue
         root = stripped[len("root ") : -1].strip()
+        # Certbot owns the HTTP-01 webroot. Never publish site files there.
+        if root.rstrip("/") == "/var/www/tracegate-acme":
+            continue
         if root:
             roots.append(root)
     return _sorted_unique_strings(roots)
@@ -1323,6 +1326,8 @@ def _set_vless_outbound_target(outbound: dict, *, host: str, port: int) -> None:
     if not isinstance(settings_block, dict):
         return
     vnext = settings_block.get("vnext")
+    if "vnext" not in settings_block and "address" in settings_block:
+        vnext = [settings_block]
     if not isinstance(vnext, list):
         return
     for hop in vnext:
@@ -1331,6 +1336,38 @@ def _set_vless_outbound_target(outbound: dict, *, host: str, port: int) -> None:
         if host:
             hop["address"] = host
         hop["port"] = int(port)
+
+
+def _normalize_entry_xray_outbounds(config: dict) -> None:
+    """Translate legacy single-peer bundles at the runtime boundary for Xray 26.12."""
+    for row in config.get("outbounds") or []:
+        if not isinstance(row, dict):
+            continue
+        protocol = row.get("protocol")
+        if protocol not in ("vless", "shadowsocks"):
+            continue
+        key = "vnext" if protocol == "vless" else "servers"
+        settings = row.get("settings")
+        if not isinstance(settings, dict) or set(settings) != {key}:
+            continue
+        peers = settings[key]
+        if not isinstance(peers, list) or len(peers) != 1 or not isinstance(peers[0], dict):
+            continue
+        peer = peers[0].copy()
+        if protocol == "vless":
+            users = peer.pop("users", None)
+            if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
+                continue
+            if peer.keys() & users[0].keys():
+                continue
+            peer.update(users[0])
+            # Keep the outer mux for rollback engines. Xray 26.12 reads it here.
+            mux = row.get("mux")
+            if isinstance(mux, dict) and mux.get("enabled") is True:
+                concurrency = mux.get("concurrency")
+                if type(concurrency) is int and concurrency > 0:
+                    peer.setdefault("multiplex", {"maxInnerConns": concurrency})
+        row["settings"] = peer
 
 
 def _enforce_reality_raw_transport(config: dict) -> None:
@@ -2356,6 +2393,9 @@ def reconcile_xray(settings: Settings) -> ReconcileXrayResult:
         _strip_xray_entry_transit_backhaul(base)
     if contract.manages_component("hysteria"):
         _strip_xray_hysteria_inbounds(base)
+
+    if is_entry:
+        _normalize_entry_xray_outbounds(base)
 
     main_runtime, v2_runtime = _split_entry_v2_runtime_configs(
         settings=settings,

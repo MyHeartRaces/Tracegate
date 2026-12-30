@@ -515,11 +515,15 @@ def _hysteria_export_mbps(effective: dict[str, Any], field: str) -> int:
     return max(1, value)
 
 
-def export_client_config(effective: dict[str, Any]) -> ExportResult:
+def export_client_config(
+    effective: dict[str, Any], *, xray_stream_slicing: bool | None = None
+) -> ExportResult:
     """
     Build a client-importable payload from Tracegate effective_config_json.
 
-    - VLESS+REALITY: returns a `vless://...` URI
+    - VLESS+REALITY: returns a `vless://...` URI. New Direct revisions enable
+      TCP stream slicing only in the Xray JSON attachment. An explicit override
+      applies to this export alone.
     - VLESS WS-TLS / gRPC-TLS: retired, always raises ClientConfigExportError
     - Hysteria2 (Direct): returns a `hysteria2://...` URI (with insecure=1 by default)
     - Hysteria2 Chain: retired, always raises ClientConfigExportError
@@ -529,6 +533,16 @@ def export_client_config(effective: dict[str, Any]) -> ExportResult:
     _reject_client_management_api(effective)
 
     proto = (effective.get("protocol") or "").strip().lower()
+    if xray_stream_slicing is None:
+        options = effective.get("client_options")
+        xray_stream_slicing = (
+            proto == "vless"
+            and effective.get("chain") is None
+            and isinstance(options, dict)
+            and options.get("xray_stream_slicing") is True
+        )
+    if xray_stream_slicing and (proto != "vless" or isinstance(effective.get("chain"), dict)):
+        raise ClientConfigExportError("Stream slicing requires a Direct Reality profile")
     if proto == "vless":
         transport = (effective.get("transport") or "").strip().lower()
         if not transport:
@@ -546,7 +560,7 @@ def export_client_config(effective: dict[str, Any]) -> ExportResult:
             "raw_reality",
             "raw-tcp-reality",
         }:
-            return _export_vless_reality(effective)
+            return _export_vless_reality(effective, xray_stream_slicing=xray_stream_slicing)
         if transport in _RETIRED_VLESS_TRANSPORTS:
             # Stored revisions of the retired WS/gRPC families stay in the
             # database but are never turned into client configs again.
@@ -569,7 +583,9 @@ def export_v2rayn(effective: dict[str, Any]) -> ExportResult:
 V2RayNExportError = ClientConfigExportError
 
 
-def _export_vless_reality(effective: dict[str, Any]) -> ExportResult:
+def _export_vless_reality(
+    effective: dict[str, Any], *, xray_stream_slicing: bool = False
+) -> ExportResult:
     server = effective.get("server")
     port = int(effective.get("port") or 443)
     uuid = effective.get("uuid")
@@ -599,33 +615,37 @@ def _export_vless_reality(effective: dict[str, Any]) -> ExportResult:
 
     name = client_profile_name(effective)
     uri = f"vless://{uuid}@{server}:{port}?{_encode_query(params, safe='/,')}#{_q(str(name))}"
-    attachment_content, attachment_filename = _build_xray_client_attachment(
-        effective,
-        {
-            "protocol": "vless",
-            "tag": "proxy",
-            "settings": {
-                "vnext": [
-                    {
-                        "address": server,
-                        "port": port,
-                        "users": [{"id": uuid, "encryption": encryption, "flow": flow}],
-                    }
-                ]
-            },
-            "streamSettings": {
-                "network": "raw",
-                "security": "reality",
-                "realitySettings": {
-                    "serverName": sni,
-                    "fingerprint": "chrome",
-                    "password": pbk,
-                    "shortId": sid,
-                    "spiderX": "/",
-                },
+    peer = {"address": server, "port": port}
+    user = {"id": uuid, "encryption": encryption, "flow": flow}
+    outbound = {
+        "protocol": "vless",
+        "tag": "proxy",
+        "settings": {"vnext": [{**peer, "users": [user]}]},
+        "streamSettings": {
+            "network": "raw",
+            "security": "reality",
+            "realitySettings": {
+                "serverName": sni,
+                "fingerprint": "chrome",
+                "password": pbk,
+                "shortId": sid,
+                "spiderX": "/",
             },
         },
-    )
+    }
+    if xray_stream_slicing:
+        # Keep Vision on its own socket. A chained freedom dialer caused
+        # intermittent transfer failures with both supported Xray versions.
+        outbound["settings"] = {**peer, **user}
+        outbound["streamSettings"]["finalmask"] = {
+            "tcp": [{
+                "type": "fragment",
+                "settings": {"packets": "1-1", "lengths": ["1-4"], "delays": ["1-2"]},
+            }],
+        }
+    attachment_content, attachment_filename = _build_xray_client_attachment(effective, outbound)
+    if xray_stream_slicing:
+        attachment_filename = attachment_filename.removesuffix(".xray.json") + "-sliced.xray.json"
     return ExportResult(
         kind="uri",
         title="VLESS REALITY link",

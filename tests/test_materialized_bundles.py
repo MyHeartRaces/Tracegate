@@ -341,7 +341,8 @@ def test_render_materialized_bundles_rewrites_runtime_files(tmp_path: Path) -> N
 
     assert "REPLACE_TLS_SERVER_NAME" not in entry_haproxy
     assert "REPLACE_ENTRY_BIND_HOST" not in entry_haproxy
-    assert "bind 192.0.2.10:443" in entry_haproxy
+    assert "  bind 192.0.2.10:443" in entry_haproxy.splitlines()
+    assert "REPLACE_ENTRY_CLIENT_MSS" not in entry_haproxy
     assert "REPLACE_TLS_SERVER_NAME" not in transit_haproxy
     assert "REPLACE_TLS_SERVER_NAME" not in entry_nginx
     assert "REPLACE_ENTRY_BIND_HOST" not in entry_nginx
@@ -633,6 +634,66 @@ def test_render_materialized_bundles_injects_hysteria_finalmask_and_ech(tmp_path
     assert bundles["ENTRY"]["features"]["echEnabled"] is False
     assert bundles["TRANSIT"]["features"]["finalMaskEnabled"] is True
     assert bundles["TRANSIT"]["features"]["echEnabled"] is True
+
+
+def test_reality_front_retries_preserve_grouped_routes(tmp_path: Path) -> None:
+    env = _base_env(tmp_path)
+    overlay = tmp_path / "overlays"
+    env["BUNDLE_PRIVATE_OVERLAY_ROOT"] = str(overlay)
+    env["REALITY_MULTI_INBOUND_GROUPS"] = json.dumps([
+        {"id": "test", "port": 2501, "dest": "group.example.com", "snis": ["group.example.com"]},
+    ])
+    ctx = MaterializedBundleRenderContext.from_environ(env)
+    render_materialized_bundles(ctx)
+    root = ctx.materialized_root / "base-transit"
+    before = json.loads((root / "xray.json").read_text())
+    original_haproxy = (root / "haproxy.cfg").read_text()
+    _write(overlay / "transit" / "reality-retry.port", "26000\n")
+    render_materialized_bundles(ctx)
+    after = json.loads((root / "xray.json").read_text())
+    base = next(row for row in after["inbounds"] if row["tag"] == "vless-reality-in")
+    assert base["streamSettings"]["realitySettings"].pop("target") == "127.0.0.1:26000"
+    assert after == before
+    text = (root / "haproxy.cfg").read_text()
+    assert text.startswith(original_haproxy.rstrip())
+    assert "bind 127.0.0.1:26000" in text
+    assert "server origin origin-transit.example:443" in text
+    assert "timeout connect 700ms" in text and "retries 3" in text
+    assert "tg_reality_front_retry" not in (ctx.materialized_root / "base-entry" / "haproxy.cfg").read_text()
+    common = overlay / "transit" / "reality-common.groups"
+    original_xray = (root / "xray.json").read_bytes()
+    _write(common, "test\n")
+    render_materialized_bundles(ctx)
+    redirected = (root / "haproxy.cfg").read_text()
+    assert redirected == text.replace("use_backend be_transit_reality_test if", "use_backend be_transit_reality if")
+    assert "use_backend be_transit_reality if reality_test_sni" in redirected
+    assert (root / "xray.json").read_bytes() == original_xray
+    for bad in ("unknown", "test test", "test.*", ""):
+        _write(common, bad)
+        with pytest.raises(MaterializedBundleRenderError):
+            render_materialized_bundles(ctx)
+
+
+def test_private_entry_client_mss_is_scoped_to_the_public_bind(tmp_path: Path) -> None:
+    env = _base_env(tmp_path)
+    env["ENTRY_CLIENT_MSS"] = "640"
+    ctx = MaterializedBundleRenderContext.from_environ(env)
+    render_materialized_bundles(ctx)
+    entry = (ctx.materialized_root / "base-entry" / "haproxy.cfg").read_text()
+    endpoint = (ctx.materialized_root / "base-transit" / "haproxy.cfg").read_text()
+    assert "  bind 192.0.2.10:443 mss 640" in entry.splitlines()
+    assert entry.count(" mss 640") == 1
+    assert " mss 640" not in endpoint
+
+
+@pytest.mark.parametrize("port", ["443", "25000\nbind :9999", "65536", "2443"])
+def test_reality_retry_rejects_invalid_or_conflicting_ports(tmp_path: Path, port: str) -> None:
+    env = _base_env(tmp_path)
+    overlay = tmp_path / "overlays"
+    env["BUNDLE_PRIVATE_OVERLAY_ROOT"] = str(overlay)
+    _write(overlay / "transit" / "reality-retry.port", port)
+    with pytest.raises(MaterializedBundleRenderError):
+        render_materialized_bundles(MaterializedBundleRenderContext.from_environ(env))
 
 
 def test_render_materialized_bundles_applies_private_overlays(tmp_path: Path) -> None:

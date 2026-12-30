@@ -13,6 +13,8 @@ injected so tests need neither a daemon nor network.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import errno
+from http.client import HTTPResponse
 import json
 import os
 from pathlib import Path
@@ -30,8 +32,14 @@ import urllib.request
 
 from tracegate.services.artifacts import ArtifactError, ArtifactStore, Runner
 from tracegate.services.engine_updates import CheckResult, Evidence, ProbeContext, ProbePlan
+from tracegate.services.hysteria_probe import issue_probe, local_route
+from tracegate.services.telemt_probe import probe_telemt_once, validate_telemt
 
 PROBE_URL = "https://www.gstatic.com/generate_204"
+PAYLOAD_SIZE = 524288
+PAYLOAD_URL = f"https://speed.cloudflare.com/__down?bytes={PAYLOAD_SIZE}"
+TELEMT_PRIMARY = "tracegate-mtproto@transit.service"
+TELEMT_HOME = "tracegate-mtproto-home@transit.service"
 REALITY_INBOUND_TAG = "vless-reality-in"
 REALITY_BACKHAUL_EMAIL = "entry-transit"
 REALITY_PROBE_PORT = 443
@@ -76,7 +84,7 @@ def socks5_https_status(port: int, url: str, timeout: float) -> int:
     parts = urlsplit(url)
     host = parts.hostname or ""
     target_port = parts.port or 443
-    path = parts.path or "/"
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
         raw.sendall(b"\x05\x01\x00")
         if _recv_exact(raw, 2) != b"\x05\x00":
@@ -102,16 +110,30 @@ def socks5_https_status(port: int, url: str, timeout: float) -> int:
                 f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: tracegate-engine-probe\r\n"
                 "Connection: close\r\n\r\n".encode("ascii")
             )
-            status_line = b""
-            while b"\r\n" not in status_line and len(status_line) < 1024:
-                chunk = tls.recv(256)
-                if not chunk:
-                    break
-                status_line += chunk
-        fields = status_line.split(b"\r\n", 1)[0].split()
-        if len(fields) < 2 or not fields[1].isdigit():
-            raise ConnectionError("no HTTP status line through the SOCKS proxy")
-        return int(fields[1])
+            with HTTPResponse(tls) as response:
+                response.begin()
+                if url == PAYLOAD_URL and len(response.read(PAYLOAD_SIZE + 1)) != PAYLOAD_SIZE:
+                    raise ConnectionError("incomplete or unexpected probe payload")
+                return response.status
+
+
+def _feed_config(path: Path, config: str) -> None:
+    """Wait for the container to open its config pipe. Never persist credentials."""
+    data = config.encode()
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            break
+        except OSError as exc:
+            if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    try:
+        if len(data) > os.fpathconf(fd, "PC_PIPE_BUF") or os.write(fd, data) != len(data):
+            raise OSError("probe config exceeds atomic pipe write")
+    finally:
+        os.close(fd)
 
 
 def free_loopback_port() -> int:
@@ -280,13 +302,23 @@ class HostProber:
                     return ProbePlan(False, common, "Reality probe unavailable: REALITY public key is not configured")
                 return ProbePlan(True, (*common, "reality-client", "backhaul-prometheus"))
             if component == "hysteria":
-                if not self.config.hysteria_backhaul_token:
-                    return ProbePlan(False, common, "the Hysteria backhaul auth token is not set")
+                if not self.config.hysteria_backhaul_token and len(self.config.agent_token) < 32:
+                    return ProbePlan(False, common, "no backhaul token or local probe identity")
                 try:
-                    self._hysteria_targets()
-                except ValueError as exc:
-                    return ProbePlan(False, common, f"Hysteria probe unavailable: {exc}")
-                return ProbePlan(True, (*common, "hysteria-client"))
+                    targets = self._hysteria_targets()
+                except ValueError:
+                    return ProbePlan(False, common, "Hysteria listeners unavailable")
+                return ProbePlan(True, (*common, *(f"hysteria-client:{t['unit']}" for t in targets)))
+            if component == "telemt":
+                try:
+                    validate_telemt(self.config.state_root)
+                    self.unit_spec(TELEMT_HOME)
+                    result = self.runner(["systemctl", "show", TELEMT_HOME, "-p", "PartOf", "--value"])
+                    if result.returncode or TELEMT_PRIMARY not in result.stdout.split():
+                        raise ValueError
+                except (ValueError, OSError):
+                    return ProbePlan(False, common, "Telemt identities, routes or paired restart unavailable")
+                return ProbePlan(True, (*common, "mtproto-home", "telemt-upstream", "telemt-client"))
             if component == "shadowtls":
                 return ProbePlan(True, (*common, "backhaul-prometheus"))
             if component == "prometheus":
@@ -295,7 +327,7 @@ class HostProber:
                 if not self.config.grafana_url:
                     return ProbePlan(False, common, "the Grafana URL is not set")
                 return ProbePlan(True, (*common, "grafana-health"))
-        if self.role == "entry" and component == "shadowtls":
+        if self.role == "entry" and component in {"shadowtls", "xray"}:
             if not self.config.agent_token:
                 return ProbePlan(False, common, "the agent token is not set")
             return ProbePlan(True, (*common, "backhaul-agent"))
@@ -377,20 +409,27 @@ class HostProber:
         results.append(self._sustain("agent-health", self._agent_health_once))
         if not all(item.ok for item in results):
             return results
-        if (
-            self.role == "endpoint"
-            and context.component == "telemt"
-            and (self.config.state_root / "private/mtproto/home-transit/config.toml").is_file()
+        if self.role == "endpoint" and context.component == "telemt" and (
+            plan.complete or (self.config.state_root / "private/mtproto/home-transit/config.toml").is_file()
         ):
-            home_unit = "tracegate-mtproto-home@transit.service"
-            digest = context.expected_digests.get("tracegate-mtproto@transit.service")
-            home = replace(context, units=(home_unit,), expected_digests={home_unit: digest} if digest else {})
+            expected = context.expected_digests.get(TELEMT_PRIMARY)
+            if not expected:
+                return [*results, Evidence("mtproto-home", False, "primary digest unavailable")]
+            home = replace(context, units=(TELEMT_HOME,), expected_digests={TELEMT_HOME: expected})
             results.append(self._sustain("mtproto-home", lambda: self._home_mtproto_once(home)))
+            if not results[-1].ok:
+                return results
+        if context.component == "hysteria" and plan.complete:
+            return [*results, *self._hysteria_probes(context)]
         for name in plan.probes:
             if name == "reality-client":
                 results.append(self._reality_probe(context))
-            elif name == "hysteria-client":
-                results.extend(self._hysteria_probes(context))
+            elif name == "telemt-client":
+                results.append(self._sustain(name, lambda: probe_telemt_once(
+                    self.config.state_root, self.config.request_timeout,
+                )))
+            elif name == "telemt-upstream":
+                results.append(self._sustain(name, lambda: self._telemt_upstream(context)))
             elif name == "backhaul-prometheus":
                 results.append(self._backhaul_probe(context, self._backhaul_from_prometheus, "backhaul-prometheus"))
             elif name == "backhaul-agent":
@@ -409,6 +448,20 @@ class HostProber:
             return False, active.detail
         digest = self._container_digests(context)
         return digest.ok, digest.detail
+
+    def _telemt_upstream(self, context: ProbeContext) -> tuple[bool, str]:
+        for unit in (TELEMT_PRIMARY, TELEMT_HOME):
+            cn = self.unit_spec(unit).container
+            state = self.runner(["docker", "inspect", "--format", "{{.State.Health.Status}}", cn])
+            if state.returncode or state.stdout.strip() != "healthy":
+                return False, f"{unit} is not healthy"
+            logs = self.runner(["docker", "logs", "--since", f"{context.since:.6f}", "--tail", "2500", cn])
+            if logs.returncode or not any(
+                "rpc" in line and "handshake" in line and " ok" in line
+                for line in (logs.stdout + logs.stderr).lower().splitlines()
+            ):
+                return False, f"{unit} lacks fresh upstream RPC handshakes"
+        return True, "both Telegram upstreams healthy"
 
     def _sustain(self, name: str, check: Callable[[], tuple[bool, str]]) -> Evidence:
         """Wait until the check first passes, then require every sample of a >=10 s window to pass."""
@@ -578,12 +631,11 @@ class HostProber:
         container = f"tracegate-engine-probe-{name}-{secrets.token_hex(4)}"
         try:
             config_path = workdir / Path(config_target).name
-            fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(config_text)
+            os.mkfifo(config_path, 0o600)
             started = self.runner(
                 [
-                    "docker", "run", "-d", "--rm", "--name", container, "--network", "host",
+                    "docker", "run", "-d", "--rm", "--pull=never", "--log-driver", "none",
+                    "--name", container, "--network", "host",
                     "--read-only", "--user", "0:0", "--cap-drop", "ALL",
                     "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp",
                     "-v", f"{config_path}:{config_target}:ro", image, *args,
@@ -591,8 +643,15 @@ class HostProber:
             )
             if started.returncode != 0:
                 return Evidence(name, False, f"client did not start (exit {started.returncode})")
+            try:
+                _feed_config(config_path, config_text)
+            except OSError:
+                return Evidence(name, False, "client did not read its configuration")
 
             def once() -> tuple[bool, str]:
+                if name == "hysteria-client":
+                    code = self.socks_fetch(socks_port, PAYLOAD_URL, self.config.request_timeout)
+                    return code == 200, f"payload HTTP {code}"
                 code = self.socks_fetch(socks_port, self.config.probe_url, self.config.request_timeout)
                 return code == 204, f"HTTP {code}"
 
@@ -653,9 +712,14 @@ class HostProber:
         except ValueError as exc:
             return Evidence("reality-client", False, str(exc))
         socks_port = self.free_port()
-        user = {"id": params["id"], "encryption": "none"}
+        settings = {
+            "address": "127.0.0.1",
+            "port": REALITY_PROBE_PORT,
+            "id": params["id"],
+            "encryption": "none",
+        }
         if params["flow"]:
-            user["flow"] = params["flow"]
+            settings["flow"] = params["flow"]
         client_config = {
             "log": {"loglevel": "warning"},
             "inbounds": [
@@ -664,7 +728,7 @@ class HostProber:
             "outbounds": [
                 {
                     "protocol": "vless",
-                    "settings": {"vnext": [{"address": "127.0.0.1", "port": REALITY_PROBE_PORT, "users": [user]}]},
+                    "settings": settings,
                     "streamSettings": {
                         "network": params["network"],
                         "security": "reality",
@@ -705,6 +769,8 @@ class HostProber:
             host = host.strip("[]")
             if host in {"", "0.0.0.0", "::"}:
                 host = "127.0.0.1"
+            if not local_route(host):
+                raise ValueError("Hysteria probe must stay on the host")
             dial = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
             obfs = server.get("obfs")
             if not isinstance(obfs, dict) or not obfs.get("type"):
@@ -728,7 +794,7 @@ class HostProber:
             socks_port = self.free_port()
             client_config = {
                 "server": target["server"],
-                "auth": self.config.hysteria_backhaul_token,
+                "auth": self.config.hysteria_backhaul_token or issue_probe(self.config.agent_token),
                 "tls": {"sni": target["sni"], "insecure": False},
                 "obfs": target["obfs"],
                 "socks5": {"listen": f"127.0.0.1:{socks_port}"},

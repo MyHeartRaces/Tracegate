@@ -16,6 +16,7 @@ from starlette.middleware.cors import CORSMiddleware
 from tracegate.observability import configure_logging, install_http_observability
 from tracegate.schemas import AgentEventEnvelope, AgentEventResponse, AgentHealthCheckResult, AgentHealthResponse
 from tracegate.security import require_agent_token
+from tracegate.services.hysteria_probe import valid_probe
 from tracegate.services.decoy_auth import (
     DecoyAuthConfigError,
     build_decoy_session_cookie,
@@ -225,7 +226,7 @@ def _hysteria_auth_candidates(row: dict) -> tuple[set[str], str]:
     return candidates, client_id
 
 
-def _match_hysteria_auth(auth_value: str) -> str:
+def _match_hysteria_auth(auth_value: str, peer: str = "") -> str:
     requested = str(auth_value or "").strip()
     if not requested:
         return ""
@@ -236,6 +237,12 @@ def _match_hysteria_auth(auth_value: str) -> str:
         return ""
 
     backhaul_token = str(settings.hysteria_endpoint_backhaul_auth_token or "").strip()
+    if (
+        not backhaul_token
+        and str(settings.agent_role or "").strip().upper() == "TRANSIT"
+        and valid_probe(str(settings.agent_auth_token or "").strip(), requested, peer)
+    ):
+        return "tracegate-hysteria-probe"
     if (
         str(settings.agent_role or "").strip().upper() == "TRANSIT"
         and backhaul_token
@@ -465,7 +472,7 @@ async def hysteria_http_auth(payload: HysteriaAuthRequest, request: Request) -> 
     if not _is_loopback_host(client_host):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
 
-    client_id = _match_hysteria_auth(payload.auth or "")
+    client_id = _match_hysteria_auth(payload.auth or "", payload.addr or "")
     if not client_id:
         logger.warning("hysteria_auth_rejected addr=%s", str(payload.addr or "").strip())
         return HysteriaAuthResponse(ok=False)
@@ -602,6 +609,8 @@ def run() -> None:
         host=settings.agent_host,
         port=settings.agent_port,
         reload=False,
+        # Allow Prometheus to reuse a connection between 15-second scrapes.
+        timeout_keep_alive=45,
         log_level=settings.log_level.lower(),
         **ssl_kwargs,
     )

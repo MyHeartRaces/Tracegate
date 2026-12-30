@@ -190,6 +190,12 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     return 0 if report.ok and (report.activated or any("already active" in line for line in report.lines)) else 1
 
 
+def _cmd_requalify_xray(args: argparse.Namespace) -> int:
+    report = build_supervisor(args).requalify_xray(args.digest)
+    _print_report(args, report)
+    return 0 if report.ok and report.activated else 1
+
+
 def _cmd_reject(args: argparse.Namespace) -> int:
     report = build_supervisor(args).reject(args.component, args.digest, reason=args.reason)
     _print_report(args, report)
@@ -239,6 +245,9 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("digest", help="sha256:<digest> of a known candidate")
     approve.add_argument("--no-soak", action="store_true", help="skip the remaining soak period")
     approve.set_defaults(func=_cmd_approve)
+    retry = sub.add_parser("requalify-xray", parents=[common], help="retest an automatic Xray rejection after repair")
+    retry.add_argument("digest", help="full rejected sha256 digest")
+    retry.set_defaults(func=_cmd_requalify_xray)
     reject = sub.add_parser("reject", parents=[common], help="never activate this digest")
     reject.add_argument("component")
     reject.add_argument("digest")
